@@ -4,6 +4,7 @@ import puppeteer, { type Browser } from "puppeteer-core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import type { BrowserLauncherOptions, SessionReusePolicy } from "../../types/browser.js";
+import { env } from "../../env.js";
 import { getExtensionPaths } from "../../utils/extensions.js";
 import { CDPService } from "./cdp.service.js";
 import { LaunchTimeoutError, ResourceError } from "./errors/launch-errors.js";
@@ -316,6 +317,25 @@ describe("CDPService lifecycle hook ownership", () => {
     expect(launched()).not.toHaveProperty("runtimeExtensions");
     expect(launched()).not.toHaveProperty("disableFeatures");
     await reusable.service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("keeps filtered args out of puppeteer's defaults too", async () => {
+    const launched = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!;
+    const filter = env.FILTER_CHROME_ARGS;
+    env.FILTER_CHROME_ARGS = ["--disable-gpu", "--disable-background-networking"];
+    try {
+      const { service } = lifecycleFixture();
+      await service.launch();
+      expect(launched().args).not.toContain("--disable-gpu");
+      expect(launched().ignoreDefaultArgs).toEqual([
+        "--enable-automation",
+        "--disable-gpu",
+        "--disable-background-networking",
+      ]);
+      await service.shutdown(ShutdownReason.SESSION_END);
+    } finally {
+      env.FILTER_CHROME_ARGS = filter;
+    }
   });
 
   test("keeps pool fingerprint headers off sessions that skip fingerprint injection", async () => {
