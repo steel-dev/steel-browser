@@ -119,7 +119,7 @@ class PageScreencast {
       mobile: isMobile,
       screenOrientation: isMobile
         ? { angle: 0, type: "portraitPrimary" }
-        : { angle: 90, type: "landscapePrimary" },
+        : { angle: 0, type: "landscapePrimary" },
       deviceScaleFactor: isMobile ? 3 : 1,
     });
 
