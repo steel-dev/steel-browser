@@ -611,6 +611,18 @@ describe("CDPService default proxy", () => {
 
     expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
   });
+
+  test("relaunches an already-running browser when the default proxy is set", async () => {
+    const { service } = lifecycleFixture();
+    await service.launch();
+    expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+    await service.launch();
+
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+  });
 });
 
 describe("CDPService profile lock", () => {

@@ -28,12 +28,16 @@ function createProxyServer() {
 }
 
 function createService({ withProxy = false } = {}) {
+  let defaultProxyUrl: string | undefined;
   const cdpService = {
     getUserAgent: () => "test-agent",
     getDimensions: () => ({ width: 1920, height: 1080 }),
     endSession: vi.fn().mockResolvedValue(undefined),
     startNewSession: vi.fn().mockResolvedValue(undefined),
-    setDefaultProxyUrl: vi.fn(),
+    setDefaultProxyUrl: vi.fn((proxyUrl?: string) => {
+      defaultProxyUrl = proxyUrl;
+    }),
+    getDefaultProxyUrl: () => defaultProxyUrl,
   };
   const service = new SessionService({
     cdpService: cdpService as never,

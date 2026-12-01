@@ -21,7 +21,10 @@ declare module "fastify" {
   }
 }
 
-const browserInstancePlugin: FastifyPluginAsync = async (fastify, _options) => {
+const browserInstancePlugin: FastifyPluginAsync<{ defaultProxyUrl?: string }> = async (
+  fastify,
+  options,
+) => {
   const loggingConfig = fastify.steelBrowserConfig?.logging || {};
   const enableStorage = loggingConfig.enableStorage ?? env.LOG_STORAGE_ENABLED ?? false;
   const enableConsoleLogging = loggingConfig.enableConsoleLogging ?? true;
@@ -53,6 +56,8 @@ const browserInstancePlugin: FastifyPluginAsync = async (fastify, _options) => {
   }
 
   const cdpService = new CDPService({}, fastify.log, storage, enableConsoleLogging);
+  // Applied before the eager launch below so the first browser starts with it.
+  cdpService.setDefaultProxyUrl(options?.defaultProxyUrl);
 
   fastify.decorate("cdpService", cdpService);
   fastify.decorate(

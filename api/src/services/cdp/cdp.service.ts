@@ -223,7 +223,16 @@ export class CDPService extends EventEmitter {
 
   /** Proxy served for launches that don't set their own proxy URL. */
   public setDefaultProxyUrl(proxyUrl?: string): void {
-    this.defaultLaunchConfig.options.proxyUrl = proxyUrl;
+    // Replace rather than mutate: the launch config may be the one describing
+    // the browser that is already running.
+    this.defaultLaunchConfig = {
+      ...this.defaultLaunchConfig,
+      options: { ...this.defaultLaunchConfig.options, proxyUrl },
+    };
+  }
+
+  public getDefaultProxyUrl(): string | undefined {
+    return this.defaultLaunchConfig.options.proxyUrl;
   }
 
   public setProxyWebSocketHandler(

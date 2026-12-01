@@ -1,0 +1,107 @@
+import Fastify from "fastify";
+import { EventEmitter } from "node:events";
+import puppeteer, { type Browser } from "puppeteer-core";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { getExtensionPaths } from "../utils/extensions.js";
+import browserInstancePlugin from "./browser.js";
+import browserWebSocket from "./browser-socket/browser-socket.js";
+
+vi.mock("puppeteer-core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("puppeteer-core")>();
+  return { ...actual, default: { launch: vi.fn() } };
+});
+
+vi.mock("../services/file.service.js", () => ({
+  FileService: {
+    getInstance: () => ({
+      cleanupFiles: vi.fn().mockResolvedValue(undefined),
+      getBaseFilesPath: () => "/fixture/downloads",
+    }),
+  },
+}));
+
+vi.mock("../services/timezone-fetcher.service.js", () => ({
+  TimezoneFetcher: class {
+    getTimezone() {
+      return Promise.resolve("UTC");
+    }
+  },
+}));
+
+vi.mock("../utils/extensions.js", () => ({
+  getExtensionPaths: vi.fn().mockResolvedValue([]),
+}));
+
+vi.mock("../services/cdp/instrumentation/target-manager.js", () => ({
+  TargetInstrumentationManager: class {
+    attach = vi.fn().mockResolvedValue(undefined);
+    detach = vi.fn();
+  },
+}));
+
+function fakeBrowser(): Browser {
+  const cdp = { send: vi.fn().mockResolvedValue({}), detach: vi.fn().mockResolvedValue(undefined) };
+  const target = {
+    type: () => "browser",
+    createCDPSession: vi.fn().mockResolvedValue(cdp),
+  };
+  const page = {
+    target: () => target,
+    createCDPSession: vi.fn().mockResolvedValue(cdp),
+    close: vi.fn().mockResolvedValue(undefined),
+    isClosed: () => false,
+    setExtraHTTPHeaders: vi.fn().mockResolvedValue(undefined),
+  };
+  return Object.assign(new EventEmitter(), {
+    close: vi.fn().mockResolvedValue(undefined),
+    process: () => ({ kill: vi.fn() }),
+    pages: vi.fn().mockResolvedValue([page]),
+    newPage: vi.fn().mockResolvedValue(page),
+    target: () => target,
+    targets: () => [],
+    wsEndpoint: () => "ws://fixture/browser",
+  }) as unknown as Browser;
+}
+
+const launchedArgs = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!.args!;
+
+async function boot(fastify: ReturnType<typeof Fastify>, options?: { defaultProxyUrl: string }) {
+  fastify.register(browserInstancePlugin, options);
+  fastify.register(browserWebSocket);
+  await fastify.ready();
+  await fastify.listen({ port: 0 });
+  // The onListen hook launches after the server starts listening.
+  await vi.waitFor(() => expect(fastify.cdpService.getBrowserInstance()).toBeTruthy());
+}
+
+beforeEach(() => {
+  vi.mocked(puppeteer.launch).mockImplementation(async () => fakeBrowser());
+  vi.mocked(getExtensionPaths).mockResolvedValue([]);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+});
+
+it("applies the configured default proxy to the boot launch", async () => {
+  const fastify = Fastify();
+
+  await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
+
+  expect(puppeteer.launch).toHaveBeenCalledTimes(1);
+  expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+
+  await fastify.close();
+});
+
+it("leaves the boot launch unchanged when no default proxy is configured", async () => {
+  const fastify = Fastify();
+
+  await boot(fastify);
+
+  expect(puppeteer.launch).toHaveBeenCalledTimes(1);
+  expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+
+  await fastify.close();
+});

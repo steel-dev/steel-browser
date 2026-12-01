@@ -68,6 +68,8 @@ export interface SteelBrowserConfig {
     maxBytes: number;
   };
   apiReference?: boolean;
+  /** Proxy used for launches that don't set their own proxy URL. */
+  defaultProxyUrl?: string;
 }
 
 const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastify, opts) => {
@@ -82,7 +84,7 @@ const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastif
   await fastify.register(requestLogger);
   await fastify.register(openAPIPlugin);
   await fastify.register(fileStoragePlugin);
-  await fastify.register(browserInstancePlugin);
+  await fastify.register(browserInstancePlugin, { defaultProxyUrl: opts.defaultProxyUrl });
   await fastify.register(seleniumPlugin);
   await fastify.register(browserWebSocket, {
     customHandlers: opts.customWsHandlers,
