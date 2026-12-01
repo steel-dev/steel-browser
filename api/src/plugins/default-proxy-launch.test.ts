@@ -63,7 +63,9 @@ function fakeBrowser(): Browser {
   }) as unknown as Browser;
 }
 
-const launchedArgs = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!.args!;
+const launchOptions = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!;
+const launchedArgs = () => launchOptions().args!;
+const launchedTz = () => (launchOptions().env as Record<string, string>).TZ;
 
 async function boot(fastify: ReturnType<typeof Fastify>, options?: { defaultProxyUrl: string }) {
   fastify.register(browserInstancePlugin, options);
@@ -86,6 +88,9 @@ afterEach(() => {
 });
 
 it("applies the configured default proxy to the boot launch", async () => {
+  timezone.getTimezone.mockImplementation(async (proxyUrl?: string) =>
+    proxyUrl ? "Asia/Tokyo" : "Pacific/Kiritimati",
+  );
   const fastify = Fastify();
 
   await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
@@ -99,17 +104,24 @@ it("applies the configured default proxy to the boot launch", async () => {
   );
   expect(puppeteer.launch).toHaveBeenCalledTimes(1);
   expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+  // The timezone Chrome launches with must be the one the configuration stores,
+  // which is the timezone resolved through the default proxy.
+  expect(await fastify.cdpService.getLaunchConfig()!.timezone).toBe("Asia/Tokyo");
+  expect(launchedTz()).toBe("Asia/Tokyo");
 
   await fastify.close();
 });
 
 it("leaves the boot launch unchanged when no default proxy is configured", async () => {
+  timezone.getTimezone.mockResolvedValue("Pacific/Kiritimati");
   const fastify = Fastify();
 
   await boot(fastify);
 
   expect(puppeteer.launch).toHaveBeenCalledTimes(1);
   expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+  expect(await fastify.cdpService.getLaunchConfig()!.timezone).toBe("Pacific/Kiritimati");
+  expect(launchedTz()).toBe("Pacific/Kiritimati");
 
   await fastify.close();
 });

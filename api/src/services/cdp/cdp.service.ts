@@ -1114,11 +1114,14 @@ export class CDPService extends EventEmitter {
         );
 
         let timezone = this.defaultTimezone;
-        if (config?.timezone) {
+        // The config describing this browser (including the default config used
+        // when none is passed) also supplies its timezone, so the launched and
+        // stored values cannot disagree.
+        if (this.launchConfig?.timezone) {
           const validatedTimezone = await executeOptional(
             this.logger,
             async () => {
-              const tz = await validateTimezone(this.logger, config.timezone!);
+              const tz = await validateTimezone(this.logger, this.launchConfig!.timezone!);
               this.logger.info(`Resolved and validated timezone: ${tz}`);
               return tz;
             },
