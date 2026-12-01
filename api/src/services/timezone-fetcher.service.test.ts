@@ -67,4 +67,14 @@ describe("TimezoneFetcher proxy lookups", () => {
 
     expect(axios.get).toHaveBeenCalledTimes(2);
   });
+
+  it("reports a failed lookup instead of applying the fallback", async () => {
+    vi.mocked(axios.get).mockRejectedValue(new Error("Request failed with status code 429"));
+    const fetcher = new TimezoneFetcher(logger);
+
+    const result = await fetcher.getTimezoneResult(proxyUrl, { fresh: true });
+
+    expect(result.timezone).toBeNull();
+    expect(result.error).toContain("429");
+  });
 });

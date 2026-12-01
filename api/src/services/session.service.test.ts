@@ -75,16 +75,38 @@ describe("SessionService default proxy", () => {
   });
 
   it("looks the timezone up through the default proxy without reusing a lookup", async () => {
-    const { service } = createService();
-    const getTimezone = vi.fn().mockResolvedValue("Europe/Berlin");
-    (service as unknown as { timezoneFetcher: unknown }).timezoneFetcher = { getTimezone };
+    const { service, cdpService } = createService();
+    const getTimezoneResult = vi.fn().mockResolvedValue({ timezone: "Europe/Berlin" });
+    const getTimezone = vi.fn();
+    (service as unknown as { timezoneFetcher: unknown }).timezoneFetcher = {
+      getTimezoneResult,
+      getTimezone,
+    };
     service.setDefaultProxyUrl("http://default-proxy:8000");
 
     await service.startSession({ credentials: {} } as never);
 
-    expect(getTimezone).toHaveBeenCalledWith("http://default-proxy:8000", expect.any(String), {
-      fresh: true,
-    });
+    expect(getTimezoneResult).toHaveBeenCalledWith("http://default-proxy:8000", { fresh: true });
+    expect(getTimezone).not.toHaveBeenCalled();
+    expect(startConfig(cdpService).options.proxyUrl).toBe("http://default-proxy:8000");
+    await expect(startConfig(cdpService).timezone).resolves.toBe("Europe/Berlin");
+  });
+
+  it("launches direct when the default proxy's timezone lookup fails", async () => {
+    const { service, cdpService } = createService();
+    const getTimezoneResult = vi.fn().mockResolvedValue({ timezone: null, error: "HTTP 429" });
+    const getTimezone = vi.fn().mockResolvedValue("Europe/Berlin");
+    (service as unknown as { timezoneFetcher: unknown }).timezoneFetcher = {
+      getTimezoneResult,
+      getTimezone,
+    };
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    await service.startSession({ credentials: {} } as never);
+
+    expect(getTimezone).toHaveBeenCalledWith(undefined, expect.any(String));
+    expect(startConfig(cdpService).options.proxyUrl).toBeUndefined();
+    await expect(startConfig(cdpService).timezone).resolves.toBe("Europe/Berlin");
   });
 
   it("looks the timezone up directly when no default proxy is set", async () => {

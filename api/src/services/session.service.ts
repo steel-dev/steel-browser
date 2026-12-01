@@ -143,6 +143,9 @@ export class SessionService {
       caCertificates,
     } = options;
 
+    const defaultProxyUrl = proxyUrl ? undefined : this.cdpService.getDefaultProxyUrl();
+    let useDefaultProxyUrl = !!defaultProxyUrl;
+
     // start fetching timezone as early as possible
     let timezonePromise: Promise<string>;
     if (options.timezone) {
@@ -150,15 +153,22 @@ export class SessionService {
     } else {
       const fallbackTimezone =
         env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone;
-      const defaultProxyUrl = this.cdpService.getDefaultProxyUrl();
       if (proxyUrl) {
         timezonePromise = this.timezoneFetcher.getTimezone(proxyUrl, fallbackTimezone);
       } else if (defaultProxyUrl) {
         // A default proxy URL is stable while its upstream can change, so never
         // share an in-flight lookup between sessions through it.
-        timezonePromise = this.timezoneFetcher.getTimezone(defaultProxyUrl, fallbackTimezone, {
+        const lookup = await this.timezoneFetcher.getTimezoneResult(defaultProxyUrl, {
           fresh: true,
         });
+        if (lookup.timezone) {
+          timezonePromise = Promise.resolve(lookup.timezone);
+        } else {
+          // The lookup gave no timezone for the default proxy's egress, so
+          // launch this session direct: its IP and timezone still match.
+          useDefaultProxyUrl = false;
+          timezonePromise = this.timezoneFetcher.getTimezone(undefined, fallbackTimezone);
+        }
       } else {
         timezonePromise = this.timezoneFetcher.getTimezone(undefined, fallbackTimezone);
       }
@@ -227,7 +237,8 @@ export class SessionService {
     const browserLauncherOptions: BrowserLauncherOptions = {
       options: {
         headless: headless ?? env.CHROME_HEADLESS,
-        proxyUrl: this.activeSession.proxyServer?.url ?? this.cdpService.getDefaultProxyUrl(),
+        proxyUrl:
+          this.activeSession.proxyServer?.url ?? (useDefaultProxyUrl ? defaultProxyUrl : undefined),
       },
       sessionContext,
       userAgent,

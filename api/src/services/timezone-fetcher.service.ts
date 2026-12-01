@@ -56,14 +56,16 @@ export class TimezoneFetcher {
   }
 
   /**
+   * Resolves the timezone, reporting failure explicitly. `timezone` is null
+   * when the lookup failed; no fallback is applied here.
+   *
    * Pass `fresh` for a proxy URL whose upstream can change between lookups, so
    * a lookup never shares a result with one made through a different upstream.
    */
-  public async getTimezone(
+  public async getTimezoneResult(
     proxyUrl?: string,
-    fallback?: string,
     options?: { fresh?: boolean },
-  ): Promise<string> {
+  ): Promise<TimezoneFetchResult> {
     const startTime = Date.now();
     try {
       const result = options?.fresh
@@ -80,8 +82,8 @@ export class TimezoneFetcher {
           },
           `[TimezoneFetcher] Successfully fetched timezone`,
         );
-        return result.timezone;
       }
+      return result;
     } catch (error) {
       const duration = Date.now() - startTime;
       this.logger.warn(
@@ -91,6 +93,21 @@ export class TimezoneFetcher {
         },
         `[TimezoneFetcher] Failed to fetch timezone: ${error}`,
       );
+      return {
+        timezone: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  public async getTimezone(
+    proxyUrl?: string,
+    fallback?: string,
+    options?: { fresh?: boolean },
+  ): Promise<string> {
+    const result = await this.getTimezoneResult(proxyUrl, options);
+    if (result.timezone) {
+      return result.timezone;
     }
 
     const fallbackTimezone = fallback || Intl.DateTimeFormat().resolvedOptions().timeZone;
