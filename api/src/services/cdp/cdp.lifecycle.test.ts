@@ -552,6 +552,67 @@ describe("CDPService lifecycle hook ownership", () => {
   });
 });
 
+describe("CDPService default proxy", () => {
+  const launchedArgs = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!.args!;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(puppeteer.launch).mockImplementation(async () => fakeBrowser());
+    vi.mocked(getExtensionPaths).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  test("launches the idle browser and its post-session relaunch with the default proxy", async () => {
+    const { service } = lifecycleFixture();
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    await service.launch();
+    expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+
+    await service.endSession();
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+  });
+
+  test("reuses the idle browser for a session that doesn't set a proxy", async () => {
+    const { service } = lifecycleFixture();
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+    const browser = await service.launch();
+
+    await service.startNewSession({
+      ...service.getLaunchConfig()!,
+      extra: { session: { id: "session" } },
+    });
+
+    expect(service.getBrowserInstance()).toBe(browser);
+    expect(puppeteer.launch).toHaveBeenCalledOnce();
+  });
+
+  test("keeps a session's own proxy URL instead of the default", async () => {
+    const { service } = lifecycleFixture();
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    await service.launch({ options: { headless: false, proxyUrl: "http://session-proxy:3128" } });
+
+    expect(launchedArgs()).toContain("--proxy-server=http://session-proxy:3128");
+    expect(launchedArgs()).not.toContain("--proxy-server=http://default-proxy:8000");
+  });
+
+  test("launches without a proxy when no default is set", async () => {
+    const { service } = lifecycleFixture();
+
+    await service.launch();
+
+    expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+  });
+});
+
 describe("CDPService profile lock", () => {
   beforeEach(() => {
     vi.useFakeTimers();

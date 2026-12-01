@@ -32,6 +32,8 @@ function createService({ withProxy = false } = {}) {
     getUserAgent: () => "test-agent",
     getDimensions: () => ({ width: 1920, height: 1080 }),
     endSession: vi.fn().mockResolvedValue(undefined),
+    startNewSession: vi.fn().mockResolvedValue(undefined),
+    setDefaultProxyUrl: vi.fn(),
   };
   const service = new SessionService({
     cdpService: cdpService as never,
@@ -45,6 +47,58 @@ function createService({ withProxy = false } = {}) {
 
   return { service, cdpService, proxy };
 }
+
+describe("SessionService default proxy", () => {
+  type CdpMock = ReturnType<typeof createService>["cdpService"];
+  const startConfig = (cdpService: CdpMock) =>
+    (cdpService.startNewSession as ReturnType<typeof vi.fn>).mock.calls[0][0];
+
+  it("uses the default for a session without a proxy and creates no proxy server", async () => {
+    const { service, cdpService } = createService();
+    const proxyFactory = vi.fn();
+    service.setProxyFactory(proxyFactory as never);
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    await service.startSession({ timezone: "UTC", credentials: {} } as never);
+
+    expect(cdpService.setDefaultProxyUrl).toHaveBeenCalledWith("http://default-proxy:8000");
+    expect(proxyFactory).not.toHaveBeenCalled();
+    expect(startConfig(cdpService).options.proxyUrl).toBe("http://default-proxy:8000");
+
+    const released = await service.endSession();
+    expect(released.proxyTxBytes).toBe(0);
+    expect(released.proxyRxBytes).toBe(0);
+  });
+
+  it("doesn't use the default for the timezone lookup", async () => {
+    const { service } = createService();
+    const getTimezone = vi.fn().mockResolvedValue("UTC");
+    (service as unknown as { timezoneFetcher: unknown }).timezoneFetcher = { getTimezone };
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    await service.startSession({ credentials: {} } as never);
+
+    expect(getTimezone).toHaveBeenCalledWith(undefined, expect.any(String));
+  });
+
+  it("serves a session's own proxy URL instead of the default", async () => {
+    const { service, cdpService } = createService();
+    const proxy = createProxyServer();
+    const proxyFactory = vi.fn(async () => proxy);
+    service.setProxyFactory(proxyFactory);
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    await service.startSession({
+      proxyUrl: "http://session-proxy:3128",
+      timezone: "UTC",
+      credentials: {} as never,
+    });
+
+    expect(proxyFactory).toHaveBeenCalledWith("http://session-proxy:3128", undefined);
+    expect(proxy.listen).toHaveBeenCalled();
+    expect(startConfig(cdpService).options.proxyUrl).toBe(proxy.url);
+  });
+});
 
 describe("SessionService.endSession proxy accounting", () => {
   it("reports the counters the proxy settles on close", async () => {

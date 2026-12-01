@@ -221,6 +221,11 @@ export class CDPService extends EventEmitter {
     this.chromeExecPath = execPath;
   }
 
+  /** Proxy served for launches that don't set their own proxy URL. */
+  public setDefaultProxyUrl(proxyUrl?: string): void {
+    this.defaultLaunchConfig.options.proxyUrl = proxyUrl;
+  }
+
   public setProxyWebSocketHandler(
     handler: ((req: IncomingMessage, socket: Duplex, head: Buffer) => Promise<void>) | null,
   ): void {

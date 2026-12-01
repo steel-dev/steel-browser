@@ -61,6 +61,7 @@ export class SessionService {
   private seleniumService: SeleniumService;
   private fileService: FileService;
   private timezoneFetcher: TimezoneFetcher;
+  private defaultProxyUrl?: string;
   public proxyFactory: ProxyFactory = (proxyUrl) => new ProxyServer(proxyUrl);
 
   public pastSessions: Session[] = [];
@@ -217,7 +218,7 @@ export class SessionService {
     const browserLauncherOptions: BrowserLauncherOptions = {
       options: {
         headless: headless ?? env.CHROME_HEADLESS,
-        proxyUrl: this.activeSession.proxyServer?.url,
+        proxyUrl: this.activeSession.proxyServer?.url ?? this.defaultProxyUrl,
       },
       sessionContext,
       userAgent,
@@ -335,5 +336,11 @@ export class SessionService {
 
   public setProxyFactory(factory: ProxyFactory) {
     this.proxyFactory = factory;
+  }
+
+  /** Proxy used for sessions and idle launches that don't set their own proxy URL. */
+  public setDefaultProxyUrl(proxyUrl?: string) {
+    this.defaultProxyUrl = proxyUrl;
+    this.cdpService.setDefaultProxyUrl(proxyUrl);
   }
 }
