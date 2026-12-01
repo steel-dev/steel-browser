@@ -55,10 +55,20 @@ export class TimezoneFetcher {
     return fetchPromise;
   }
 
-  public async getTimezone(proxyUrl?: string, fallback?: string): Promise<string> {
+  /**
+   * Pass `fresh` for a proxy URL whose upstream can change between lookups, so
+   * a lookup never shares a result with one made through a different upstream.
+   */
+  public async getTimezone(
+    proxyUrl?: string,
+    fallback?: string,
+    options?: { fresh?: boolean },
+  ): Promise<string> {
     const startTime = Date.now();
     try {
-      const result = await this.startFetch(proxyUrl);
+      const result = options?.fresh
+        ? await this.fetchTimezoneInternal(proxyUrl)
+        : await this.startFetch(proxyUrl);
       if (result.timezone) {
         const duration = Date.now() - startTime;
         this.logger.info(

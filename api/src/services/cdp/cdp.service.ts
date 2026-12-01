@@ -117,6 +117,8 @@ export class CDPService extends EventEmitter {
   private retryManager: RetryManager;
   private targetInstrumentationManager: TargetInstrumentationManager;
   private instrumentationLogger: BrowserLogger;
+  private timezoneFetcher: TimezoneFetcher;
+  private coldStartTimezone: Promise<string>;
 
   private blockedHosts: string[] = [];
   private compiledUrlPatterns: RegExp[] = [];
@@ -167,8 +169,8 @@ export class CDPService extends EventEmitter {
     this.shuttingDown = false;
 
     // Initialize timezone fetcher for cold start
-    const timezoneFetcher = new TimezoneFetcher(logger);
-    const coldStartTimezone = timezoneFetcher.getTimezone(undefined, this.defaultTimezone);
+    this.timezoneFetcher = new TimezoneFetcher(logger);
+    this.coldStartTimezone = this.timezoneFetcher.getTimezone(undefined, this.defaultTimezone);
 
     this.defaultLaunchConfig = {
       options: {
@@ -179,7 +181,7 @@ export class CDPService extends EventEmitter {
       blockAds: true,
       extensions: [],
       userDataDir: env.CHROME_USER_DATA_DIR || path.join(os.tmpdir(), "steel-chrome"),
-      timezone: coldStartTimezone,
+      timezone: this.coldStartTimezone,
       userPreferences: {
         plugins: {
           always_open_pdf_externally: true,
@@ -228,6 +230,11 @@ export class CDPService extends EventEmitter {
     this.defaultLaunchConfig = {
       ...this.defaultLaunchConfig,
       options: { ...this.defaultLaunchConfig.options, proxyUrl },
+      // The idle browser's timezone has to follow the same egress as its
+      // traffic, so look it up through the proxy instead of the direct path.
+      timezone: proxyUrl
+        ? this.timezoneFetcher.getTimezone(proxyUrl, this.defaultTimezone, { fresh: true })
+        : this.coldStartTimezone,
     };
   }
 

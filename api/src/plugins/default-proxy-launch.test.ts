@@ -6,6 +6,8 @@ import { getExtensionPaths } from "../utils/extensions.js";
 import browserInstancePlugin from "./browser.js";
 import browserWebSocket from "./browser-socket/browser-socket.js";
 
+const timezone = vi.hoisted(() => ({ getTimezone: vi.fn() }));
+
 vi.mock("puppeteer-core", async (importOriginal) => {
   const actual = await importOriginal<typeof import("puppeteer-core")>();
   return { ...actual, default: { launch: vi.fn() } };
@@ -22,9 +24,7 @@ vi.mock("../services/file.service.js", () => ({
 
 vi.mock("../services/timezone-fetcher.service.js", () => ({
   TimezoneFetcher: class {
-    getTimezone() {
-      return Promise.resolve("UTC");
-    }
+    getTimezone = timezone.getTimezone;
   },
 }));
 
@@ -77,6 +77,7 @@ async function boot(fastify: ReturnType<typeof Fastify>, options?: { defaultProx
 beforeEach(() => {
   vi.mocked(puppeteer.launch).mockImplementation(async () => fakeBrowser());
   vi.mocked(getExtensionPaths).mockResolvedValue([]);
+  timezone.getTimezone.mockResolvedValue("UTC");
 });
 
 afterEach(() => {
@@ -89,6 +90,13 @@ it("applies the configured default proxy to the boot launch", async () => {
 
   await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
 
+  expect(timezone.getTimezone).toHaveBeenCalledWith(
+    "http://default-proxy:8000",
+    expect.any(String),
+    {
+      fresh: true,
+    },
+  );
   expect(puppeteer.launch).toHaveBeenCalledTimes(1);
   expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
 

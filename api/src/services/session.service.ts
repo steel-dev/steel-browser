@@ -148,10 +148,20 @@ export class SessionService {
     if (options.timezone) {
       timezonePromise = Promise.resolve(options.timezone);
     } else {
-      timezonePromise = this.timezoneFetcher.getTimezone(
-        proxyUrl,
-        env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone,
-      );
+      const fallbackTimezone =
+        env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const defaultProxyUrl = this.cdpService.getDefaultProxyUrl();
+      if (proxyUrl) {
+        timezonePromise = this.timezoneFetcher.getTimezone(proxyUrl, fallbackTimezone);
+      } else if (defaultProxyUrl) {
+        // A default proxy URL is stable while its upstream can change, so never
+        // share an in-flight lookup between sessions through it.
+        timezonePromise = this.timezoneFetcher.getTimezone(defaultProxyUrl, fallbackTimezone, {
+          fresh: true,
+        });
+      } else {
+        timezonePromise = this.timezoneFetcher.getTimezone(undefined, fallbackTimezone);
+      }
     }
 
     // If dimensions not provided, get from CDP service

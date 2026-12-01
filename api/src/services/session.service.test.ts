@@ -74,15 +74,43 @@ describe("SessionService default proxy", () => {
     expect(released.proxyRxBytes).toBe(0);
   });
 
-  it("doesn't use the default for the timezone lookup", async () => {
+  it("looks the timezone up through the default proxy without reusing a lookup", async () => {
     const { service } = createService();
-    const getTimezone = vi.fn().mockResolvedValue("UTC");
+    const getTimezone = vi.fn().mockResolvedValue("Europe/Berlin");
     (service as unknown as { timezoneFetcher: unknown }).timezoneFetcher = { getTimezone };
     service.setDefaultProxyUrl("http://default-proxy:8000");
 
     await service.startSession({ credentials: {} } as never);
 
+    expect(getTimezone).toHaveBeenCalledWith("http://default-proxy:8000", expect.any(String), {
+      fresh: true,
+    });
+  });
+
+  it("looks the timezone up directly when no default proxy is set", async () => {
+    const { service } = createService();
+    const getTimezone = vi.fn().mockResolvedValue("UTC");
+    (service as unknown as { timezoneFetcher: unknown }).timezoneFetcher = { getTimezone };
+
+    await service.startSession({ credentials: {} } as never);
+
     expect(getTimezone).toHaveBeenCalledWith(undefined, expect.any(String));
+  });
+
+  it("looks the timezone up through a session's own proxy as before", async () => {
+    const { service } = createService();
+    const proxy = createProxyServer();
+    service.setProxyFactory(vi.fn(async () => proxy));
+    const getTimezone = vi.fn().mockResolvedValue("UTC");
+    (service as unknown as { timezoneFetcher: unknown }).timezoneFetcher = { getTimezone };
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    await service.startSession({
+      proxyUrl: "http://session-proxy:3128",
+      credentials: {} as never,
+    });
+
+    expect(getTimezone).toHaveBeenCalledWith("http://session-proxy:3128", expect.any(String));
   });
 
   it("serves a session's own proxy URL instead of the default", async () => {
