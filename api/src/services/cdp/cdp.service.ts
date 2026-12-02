@@ -232,6 +232,7 @@ export class CDPService extends EventEmitter {
       options: { ...this.defaultLaunchConfig.options, proxyUrl },
       // The idle browser's timezone has to follow the same egress as its
       // traffic, so look it up through the proxy instead of the direct path.
+      // Resolved once here; endSession's relaunch reuses this promise.
       timezone: proxyUrl
         ? this.timezoneFetcher.getTimezone(proxyUrl, this.defaultTimezone, { fresh: true })
         : this.coldStartTimezone,

@@ -128,6 +128,8 @@ export class TimezoneFetcher {
           httpAgent: agent,
           httpsAgent: agent,
           timeout: this.FETCH_TIMEOUT,
+          // The axios timeout does not fire while a proxy CONNECT is pending.
+          signal: AbortSignal.timeout(this.FETCH_TIMEOUT),
         });
 
         const timezone = service.parseTimezone(response.data);

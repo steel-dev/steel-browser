@@ -156,6 +156,9 @@ export class SessionService {
       if (proxyUrl) {
         timezonePromise = this.timezoneFetcher.getTimezone(proxyUrl, fallbackTimezone);
       } else if (defaultProxyUrl) {
+        // Run the direct lookup alongside the proxy lookup so a fallback never
+        // adds a second wait; getTimezone always resolves with a fallback.
+        const directTimezone = this.timezoneFetcher.getTimezone(undefined, fallbackTimezone);
         // A default proxy URL is stable while its upstream can change, so never
         // share an in-flight lookup between sessions through it.
         const lookup = await this.timezoneFetcher.getTimezoneResult(defaultProxyUrl, {
@@ -167,7 +170,7 @@ export class SessionService {
           // The lookup gave no timezone for the default proxy's egress, so
           // launch this session direct: its IP and timezone still match.
           useDefaultProxyUrl = false;
-          timezonePromise = this.timezoneFetcher.getTimezone(undefined, fallbackTimezone);
+          timezonePromise = directTimezone;
         }
       } else {
         timezonePromise = this.timezoneFetcher.getTimezone(undefined, fallbackTimezone);

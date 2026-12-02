@@ -32,8 +32,13 @@ async function closeEphemeralContext(context: BrowserContext | null): Promise<vo
 function pageProxyUrl(
   sessionService: SessionService,
   proxy: IProxyServer | null,
+  browserService: CDPService,
 ): string | undefined {
-  return proxy?.url ?? sessionService.activeSession?.proxyServer?.url;
+  return (
+    proxy?.url ??
+    sessionService.activeSession?.proxyServer?.url ??
+    browserService.getLaunchConfig()?.options?.proxyUrl
+  );
 }
 
 export function pageLoadTimeLeft(navigationMs: number): number {
@@ -158,14 +163,15 @@ export const handleScrape = async (
       const targetUrl = normalizedUrl || url!;
       const downloadStart = Date.now();
       const download = await fetchPdf(page, (pdfResponse ?? response)?.url() || targetUrl, {
-        proxyUrl: pageProxyUrl(sessionService, proxy),
+        proxyUrl: pageProxyUrl(sessionService, proxy, browserService),
         timeoutMs: pageLoadTimeLeft(navigationMs),
       });
       times.pdfDownloadTime = Date.now() - downloadStart;
       const pdfBuffer = download.buffer;
 
-      const { buildHtmlLikeMetadataFromPdf, convertPdfWithMupdf } =
-        await import("../../utils/scrape/pdfToHtml.js");
+      const { buildHtmlLikeMetadataFromPdf, convertPdfWithMupdf } = await import(
+        "../../utils/scrape/pdfToHtml.js"
+      );
       const convertStart = Date.now();
       let conversion: PdfConversion | undefined;
       try {
@@ -564,7 +570,7 @@ export const handleScreenshot = async (
       });
       if (navigation.isPdf) {
         const download = await fetchPdf(page, navigation.pdfResponse?.url() || normalizedUrl, {
-          proxyUrl: pageProxyUrl(sessionService, proxy),
+          proxyUrl: pageProxyUrl(sessionService, proxy, browserService),
           timeoutMs: pageLoadTimeLeft(Date.now() - navigationStart),
         });
         pdfDocument = download.buffer;
@@ -658,7 +664,7 @@ export const handlePDF = async (
       });
       if (navigation.isPdf) {
         const download = await fetchPdf(page, navigation.pdfResponse?.url() || normalizedUrl, {
-          proxyUrl: pageProxyUrl(sessionService, proxy),
+          proxyUrl: pageProxyUrl(sessionService, proxy, browserService),
           timeoutMs: pageLoadTimeLeft(Date.now() - navigationStart),
         });
         pdfDocument = download.buffer;

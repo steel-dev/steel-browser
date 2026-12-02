@@ -77,7 +77,7 @@ describe("SessionService default proxy", () => {
   it("looks the timezone up through the default proxy without reusing a lookup", async () => {
     const { service, cdpService } = createService();
     const getTimezoneResult = vi.fn().mockResolvedValue({ timezone: "Europe/Berlin" });
-    const getTimezone = vi.fn();
+    const getTimezone = vi.fn().mockResolvedValue("UTC");
     (service as unknown as { timezoneFetcher: unknown }).timezoneFetcher = {
       getTimezoneResult,
       getTimezone,
@@ -87,7 +87,8 @@ describe("SessionService default proxy", () => {
     await service.startSession({ credentials: {} } as never);
 
     expect(getTimezoneResult).toHaveBeenCalledWith("http://default-proxy:8000", { fresh: true });
-    expect(getTimezone).not.toHaveBeenCalled();
+    // The direct lookup runs alongside so a fallback won't wait for it twice.
+    expect(getTimezone).toHaveBeenCalledWith(undefined, expect.any(String));
     expect(startConfig(cdpService).options.proxyUrl).toBe("http://default-proxy:8000");
     await expect(startConfig(cdpService).timezone).resolves.toBe("Europe/Berlin");
   });
