@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { isSimilarConfig } from "./validation.js";
+import { getReuseConfigMismatches, isSimilarConfig } from "./validation.js";
 import type { BrowserLauncherOptions } from "../../../types/browser.js";
 
 // Minimal valid config — only required field is `options`
@@ -10,7 +10,76 @@ const withCerts = (certs: string[]): BrowserLauncherOptions => ({
   caCertificates: certs,
 });
 
+describe("getReuseConfigMismatches", () => {
+  it("reports no mismatches for identical configurations", () => {
+    expect(getReuseConfigMismatches(base, { ...base })).toEqual([]);
+  });
+
+  it("does not resolve or report the timezone", () => {
+    const current: BrowserLauncherOptions = {
+      options: {},
+      timezone: Promise.resolve("UTC"),
+    };
+    const next: BrowserLauncherOptions = {
+      options: {},
+      timezone: Promise.resolve("Asia/Tokyo"),
+    };
+    expect(getReuseConfigMismatches(current, next)).toEqual([]);
+  });
+
+  it("names a proxy-only mismatch", () => {
+    const current: BrowserLauncherOptions = { options: { proxyUrl: "http://proxy-a:3128" } };
+    const next: BrowserLauncherOptions = { options: { proxyUrl: "http://proxy-b:3128" } };
+    expect(getReuseConfigMismatches(current, next)).toEqual(["proxyUrl"]);
+  });
+
+  it("treats unserialisable values as mismatches instead of throwing", () => {
+    const current: BrowserLauncherOptions = { options: {} };
+    const next: BrowserLauncherOptions = { options: {}, extra: { counter: 1n } };
+    expect(getReuseConfigMismatches(current, next)).toEqual(["extra"]);
+  });
+
+  it("reports every synchronous mismatched field", () => {
+    const current: BrowserLauncherOptions = {
+      options: { proxyUrl: "http://proxy-a:3128" },
+      userAgent: "current-agent",
+      dimensions: { width: 1280, height: 720 },
+    };
+    const next: BrowserLauncherOptions = {
+      options: { proxyUrl: "http://proxy-b:3128" },
+      userAgent: "next-agent",
+      dimensions: { width: 1920, height: 1080 },
+    };
+    expect(getReuseConfigMismatches(current, next)).toEqual([
+      "proxyUrl",
+      "userAgent",
+      "dimensions",
+    ]);
+  });
+});
+
 describe("isSimilarConfig", () => {
+  it("names a timezone mismatch through the boolean result", async () => {
+    const current: BrowserLauncherOptions = {
+      options: {},
+      timezone: Promise.resolve("UTC"),
+    };
+    const next: BrowserLauncherOptions = {
+      options: {},
+      timezone: Promise.resolve("Asia/Tokyo"),
+    };
+    expect(await isSimilarConfig(current, next)).toBe(false);
+  });
+
+  it("short-circuits before an unserialisable field when an earlier field differs", async () => {
+    const current: BrowserLauncherOptions = { options: { proxyUrl: "http://proxy-a:3128" } };
+    const next: BrowserLauncherOptions = {
+      options: { proxyUrl: "http://proxy-b:3128" },
+      extra: { counter: 1n },
+    };
+    expect(await isSimilarConfig(current, next)).toBe(false);
+  });
+
   describe("missing configs", () => {
     it("returns false when both configs are undefined", async () => {
       expect(await isSimilarConfig(undefined, undefined)).toBe(false);

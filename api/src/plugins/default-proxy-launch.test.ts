@@ -3,10 +3,14 @@ import { EventEmitter } from "node:events";
 import puppeteer, { type Browser } from "puppeteer-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getExtensionPaths } from "../utils/extensions.js";
+import { SessionService } from "../services/session.service.js";
 import browserInstancePlugin from "./browser.js";
 import browserWebSocket from "./browser-socket/browser-socket.js";
 
-const timezone = vi.hoisted(() => ({ getTimezone: vi.fn() }));
+const timezone = vi.hoisted(() => ({
+  getTimezone: vi.fn(),
+  getTimezoneResult: vi.fn(),
+}));
 
 vi.mock("puppeteer-core", async (importOriginal) => {
   const actual = await importOriginal<typeof import("puppeteer-core")>();
@@ -25,6 +29,7 @@ vi.mock("../services/file.service.js", () => ({
 vi.mock("../services/timezone-fetcher.service.js", () => ({
   TimezoneFetcher: class {
     getTimezone = timezone.getTimezone;
+    getTimezoneResult = timezone.getTimezoneResult;
   },
 }));
 
@@ -73,13 +78,16 @@ async function boot(fastify: ReturnType<typeof Fastify>, options?: { defaultProx
   await fastify.ready();
   await fastify.listen({ port: 0 });
   // The onListen hook launches after the server starts listening.
-  await vi.waitFor(() => expect(fastify.cdpService.getBrowserInstance()).toBeTruthy());
+  await vi.waitFor(() => expect(fastify.cdpService.getBrowserInstance()).toBeTruthy(), {
+    timeout: 5000,
+  });
 }
 
 beforeEach(() => {
   vi.mocked(puppeteer.launch).mockImplementation(async () => fakeBrowser());
   vi.mocked(getExtensionPaths).mockResolvedValue([]);
   timezone.getTimezone.mockResolvedValue("UTC");
+  timezone.getTimezoneResult.mockResolvedValue({ timezone: "UTC" });
 });
 
 afterEach(() => {
@@ -122,6 +130,56 @@ it("leaves the boot launch unchanged when no default proxy is configured", async
   expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
   expect(await fastify.cdpService.getLaunchConfig()!.timezone).toBe("Pacific/Kiritimati");
   expect(launchedTz()).toBe("Pacific/Kiritimati");
+
+  await fastify.close();
+});
+
+const sessionServiceFor = (fastify: ReturnType<typeof Fastify>) =>
+  new SessionService({
+    cdpService: fastify.cdpService,
+    seleniumService: { close: vi.fn() } as never,
+    fileService: {} as never,
+    logger: fastify.log,
+  });
+
+it("reports reuse for a session that runs through the default proxy", async () => {
+  const fastify = Fastify();
+  await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
+  const sessionService = sessionServiceFor(fastify);
+
+  await sessionService.startSession({
+    credentials: {},
+    deviceConfig: { device: "desktop" },
+    dimensions: { width: 1920, height: 1080 },
+  } as never);
+
+  expect(puppeteer.launch).toHaveBeenCalledTimes(1);
+  expect(fastify.cdpService.getLastLaunchOutcome()).toEqual({ reused: true, mismatches: [] });
+
+  await fastify.close();
+});
+
+it("reports the proxy and timezone fields when a failed lookup relaunches direct", async () => {
+  timezone.getTimezone.mockImplementation(async (proxyUrl?: string) =>
+    proxyUrl ? "Asia/Tokyo" : "America/New_York",
+  );
+  timezone.getTimezoneResult.mockResolvedValue({ timezone: null, error: "unavailable" });
+  const fastify = Fastify();
+  await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
+  const sessionService = sessionServiceFor(fastify);
+
+  await sessionService.startSession({
+    credentials: {},
+    deviceConfig: { device: "desktop" },
+    dimensions: { width: 1920, height: 1080 },
+  } as never);
+
+  expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+  expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+  expect(fastify.cdpService.getLastLaunchOutcome()).toEqual({
+    reused: false,
+    mismatches: ["proxyUrl", "timezone"],
+  });
 
   await fastify.close();
 });

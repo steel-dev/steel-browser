@@ -194,3 +194,93 @@ export async function isSimilarConfig(
     (await timezoneComparisonPromise)
   );
 }
+
+/** Names the launch fields that differ, treating unserialisable values as mismatches. */
+export function getReuseConfigMismatches(
+  current?: BrowserLauncherOptions,
+  next?: BrowserLauncherOptions,
+): string[] {
+  if (!current || !next) {
+    return [];
+  }
+
+  const normalizeArgs = (args?: string[]) => (args || []).filter(Boolean).slice().sort();
+  const normalizeExt = (ext?: string[]) => (ext || []).slice().sort();
+  const {
+    session: _s1,
+    streaming: _w1,
+    ...currentExtra
+  } = (current.extra ?? {}) as Record<string, unknown>;
+  const {
+    session: _s2,
+    streaming: _w2,
+    ...nextExtra
+  } = (next.extra ?? {}) as Record<string, unknown>;
+
+  const mismatches: string[] = [];
+  const compare = (field: string, differs: () => boolean) => {
+    try {
+      if (differs()) mismatches.push(field);
+    } catch {
+      mismatches.push(field);
+    }
+  };
+
+  compare(
+    "headless",
+    () => (current.options?.headless ?? true) !== (next.options?.headless ?? true),
+  );
+  compare(
+    "runtimeExtensions",
+    () => Boolean(current.options?.runtimeExtensions) !== Boolean(next.options?.runtimeExtensions),
+  );
+  compare("proxyUrl", () => (current.options?.proxyUrl || "") !== (next.options?.proxyUrl || ""));
+  compare("userAgent", () => (current.userAgent || "") !== (next.userAgent || ""));
+  compare("userDataDir", () => (current.userDataDir || "") !== (next.userDataDir || ""));
+  compare(
+    "fingerprint",
+    () => (current.skipFingerprintInjection ?? false) !== (next.skipFingerprintInjection ?? false),
+  );
+  compare(
+    "dimensions",
+    () =>
+      (current.dimensions?.width ?? 1920) !== (next.dimensions?.width ?? 1920) ||
+      (current.dimensions?.height ?? 1080) !== (next.dimensions?.height ?? 1080),
+  );
+  compare("blockAds", () => (current.blockAds ?? true) !== (next.blockAds ?? true));
+  compare(
+    "args",
+    () =>
+      JSON.stringify(normalizeArgs(current.options?.args)) !==
+      JSON.stringify(normalizeArgs(next.options?.args)),
+  );
+  compare(
+    "disableFeatures",
+    () =>
+      JSON.stringify([...new Set(current.options?.disableFeatures)].sort()) !==
+      JSON.stringify([...new Set(next.options?.disableFeatures)].sort()),
+  );
+  compare(
+    "extensions",
+    () =>
+      JSON.stringify(normalizeExt(current.extensions)) !==
+      JSON.stringify(normalizeExt(next.extensions)),
+  );
+  compare("extra", () => JSON.stringify(currentExtra) !== JSON.stringify(nextExtra));
+  compare(
+    "userPreferences",
+    () => JSON.stringify(current.userPreferences) !== JSON.stringify(next.userPreferences),
+  );
+  compare(
+    "deviceConfig",
+    () => JSON.stringify(current.deviceConfig) !== JSON.stringify(next.deviceConfig),
+  );
+  compare(
+    "caCertificates",
+    () =>
+      JSON.stringify((current.caCertificates ?? []).slice().sort()) !==
+      JSON.stringify((next.caCertificates ?? []).slice().sort()),
+  );
+
+  return mismatches;
+}

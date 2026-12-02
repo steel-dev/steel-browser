@@ -844,6 +844,170 @@ describe("CDPService cookies", () => {
   });
 });
 
+describe("CDPService launch outcome", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(puppeteer.launch).mockImplementation(async () => fakeBrowser());
+    vi.mocked(getExtensionPaths).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  test("is null before the first launch", () => {
+    const { service } = lifecycleFixture();
+    expect(service.getLastLaunchOutcome()).toBeNull();
+  });
+
+  test("marks the first launch as having no previous instance", async () => {
+    const { service } = lifecycleFixture();
+    await service.launch();
+
+    expect(service.getLastLaunchOutcome()).toEqual({
+      reused: false,
+      mismatches: ["no-instance"],
+    });
+
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("records reuse with no mismatches", async () => {
+    const { service } = lifecycleFixture();
+    await service.launch();
+
+    await service.startNewSession({ ...service.getLaunchConfig()! });
+
+    expect(service.getLastLaunchOutcome()).toEqual({ reused: true, mismatches: [] });
+
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("names every mismatched field when it relaunches", async () => {
+    const { service } = lifecycleFixture();
+    await service.launch();
+    const idle = service.getLaunchConfig()!;
+
+    await service.startNewSession({
+      ...idle,
+      options: { ...idle.options, proxyUrl: "http://proxy:3128" },
+      timezone: Promise.resolve("Asia/Tokyo"),
+    });
+
+    expect(service.getLastLaunchOutcome()).toEqual({
+      reused: false,
+      mismatches: ["proxyUrl", "timezone"],
+    });
+
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("names a timezone-only relaunch", async () => {
+    const { service } = lifecycleFixture();
+    await service.launch();
+    const idle = service.getLaunchConfig()!;
+
+    await service.startNewSession({
+      ...idle,
+      timezone: Promise.resolve("Asia/Tokyo"),
+    });
+
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(service.getLastLaunchOutcome()).toEqual({
+      reused: false,
+      mismatches: ["timezone"],
+    });
+
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("relaunches past an unserialisable extra without throwing", async () => {
+    const { service } = lifecycleFixture();
+    await service.launch();
+    const idle = service.getLaunchConfig()!;
+
+    await service.startNewSession({
+      ...idle,
+      options: { ...idle.options, proxyUrl: "http://proxy:3128" },
+      extra: { counter: 1n },
+    });
+
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(service.getLastLaunchOutcome()).toEqual({
+      reused: false,
+      mismatches: ["proxyUrl", "extra"],
+    });
+
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("keeps a timezone reason across a retry after a hook failure", async () => {
+    vi.useRealTimers();
+    const { service } = lifecycleFixture();
+    await service.launch();
+    const idle = service.getLaunchConfig()!;
+    let failNext = true;
+    service.registerLaunchHook(() => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("hook failed before validation");
+      }
+    });
+
+    await service.startNewSession({
+      ...idle,
+      timezone: Promise.resolve("Asia/Tokyo"),
+    });
+
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(service.getLastLaunchOutcome()).toEqual({ reused: false, mismatches: ["timezone"] });
+
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("keeps the relaunch reason when a retry reuses the replacement browser", async () => {
+    vi.useRealTimers();
+    const { service } = lifecycleFixture();
+    await service.launch();
+    const idle = service.getLaunchConfig()!;
+    const replacement = fakeBrowser();
+    vi.mocked(puppeteer.launch).mockResolvedValueOnce(replacement);
+    vi.mocked(replacement.pages).mockRejectedValueOnce(new Error("page access failed"));
+
+    await service.startNewSession({
+      ...idle,
+      options: { ...idle.options, proxyUrl: "http://proxy:3128" },
+      timezone: Promise.resolve("UTC"),
+    });
+
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(service.getLastLaunchOutcome()).toEqual({
+      reused: false,
+      mismatches: ["proxyUrl"],
+    });
+
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("clears the outcome on terminal failure", async () => {
+    const { service } = lifecycleFixture();
+    await service.launch();
+    const idle = service.getLaunchConfig()!;
+
+    await expect(
+      service.startNewSession({
+        ...idle,
+        dimensions: { width: 0, height: 0 },
+      }),
+    ).rejects.toThrow();
+
+    expect(service.getLastLaunchOutcome()).toBeNull();
+  });
+});
+
 describe("CDPService session data", () => {
   afterEach(() => {
     vi.useRealTimers();
