@@ -1,5 +1,5 @@
 import { IncomingMessage } from "http";
-import puppeteer, { Browser, CDPSession, Page } from "puppeteer-core";
+import puppeteer, { Browser, CDPSession, Page, Target } from "puppeteer-core";
 import { Duplex } from "stream";
 import WebSocket, { Server } from "ws";
 
@@ -15,6 +15,20 @@ import {
 } from "../../types/casting.js";
 import { getPageFavicon, getPageTitle, navigatePage } from "../../utils/casting.js";
 import { CastFormat, subscribeToScreencast } from "./page-screencast.js";
+
+/**
+ * Target filter for the cast socket's puppeteer.connect().
+ *
+ * Chrome can list a target with no URL that it never auto-attaches, for example an
+ * iframe on a page that runs a captcha. puppeteer.connect() waits until every page
+ * and iframe it discovers has attached, so one such target makes the connect, and
+ * the cast socket, wait forever (puppeteer/puppeteer#12715). Puppeteer reports
+ * these frames as type "other". The cast handler only needs tabs and pages, so it
+ * skips them.
+ */
+export function castTargetFilter(target: Target): boolean {
+  return !(target.type() === "other" && target.url() === "");
+}
 
 export async function handleCastSession(
   request: IncomingMessage,
@@ -179,6 +193,7 @@ export async function handleCastSession(
     try {
       browser = await puppeteer.connect({
         browserWSEndpoint: `ws://${env.HOST}:${env.PORT}`,
+        targetFilter: castTargetFilter,
       });
 
       if (!browser) {
