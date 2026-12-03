@@ -6,6 +6,8 @@ import { getExtensionPaths } from "../utils/extensions.js";
 import browserInstancePlugin from "./browser.js";
 import browserWebSocket from "./browser-socket/browser-socket.js";
 
+const timezone = vi.hoisted(() => ({ getTimezone: vi.fn() }));
+
 vi.mock("puppeteer-core", async (importOriginal) => {
   const actual = await importOriginal<typeof import("puppeteer-core")>();
   return { ...actual, default: { launch: vi.fn() } };
@@ -22,9 +24,7 @@ vi.mock("../services/file.service.js", () => ({
 
 vi.mock("../services/timezone-fetcher.service.js", () => ({
   TimezoneFetcher: class {
-    getTimezone() {
-      return Promise.resolve("UTC");
-    }
+    getTimezone = timezone.getTimezone;
   },
 }));
 
@@ -63,7 +63,9 @@ function fakeBrowser(): Browser {
   }) as unknown as Browser;
 }
 
-const launchedArgs = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!.args!;
+const launchOptions = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!;
+const launchedArgs = () => launchOptions().args!;
+const launchedTz = () => (launchOptions().env as Record<string, string>).TZ;
 
 async function boot(fastify: ReturnType<typeof Fastify>, options?: { defaultProxyUrl: string }) {
   fastify.register(browserInstancePlugin, options);
@@ -77,6 +79,7 @@ async function boot(fastify: ReturnType<typeof Fastify>, options?: { defaultProx
 beforeEach(() => {
   vi.mocked(puppeteer.launch).mockImplementation(async () => fakeBrowser());
   vi.mocked(getExtensionPaths).mockResolvedValue([]);
+  timezone.getTimezone.mockResolvedValue("UTC");
 });
 
 afterEach(() => {
@@ -85,17 +88,23 @@ afterEach(() => {
 });
 
 it("applies the configured default proxy to the boot launch", async () => {
+  timezone.getTimezone.mockResolvedValue("Asia/Tokyo");
   const fastify = Fastify();
 
   await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
 
   expect(puppeteer.launch).toHaveBeenCalledTimes(1);
   expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+  // The reuse check compares against the stored timezone, so Chrome must launch
+  // with that same value rather than the fallback.
+  expect(await fastify.cdpService.getLaunchConfig()!.timezone).toBe("Asia/Tokyo");
+  expect(launchedTz()).toBe("Asia/Tokyo");
 
   await fastify.close();
 });
 
 it("leaves the boot launch unchanged when no default proxy is configured", async () => {
+  timezone.getTimezone.mockResolvedValue("Pacific/Kiritimati");
   const fastify = Fastify();
 
   await boot(fastify);
@@ -103,6 +112,8 @@ it("leaves the boot launch unchanged when no default proxy is configured", async
   expect(puppeteer.launch).toHaveBeenCalledTimes(1);
   expect(Object.hasOwn(fastify.cdpService.getLaunchConfig()!.options, "proxyUrl")).toBe(false);
   expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+  expect(await fastify.cdpService.getLaunchConfig()!.timezone).toBe("Pacific/Kiritimati");
+  expect(launchedTz()).toBe("Pacific/Kiritimati");
 
   await fastify.close();
 });
