@@ -351,4 +351,22 @@ describe("commands host", () => {
     activeSession.status = "released";
     expect(host.released("new")).toBe(true);
   });
+
+  test("ends through an injected endSession instead of the session service", async () => {
+    const endSession = vi.fn().mockResolvedValue(undefined);
+    const hostEnd = vi.fn().mockResolvedValue(undefined);
+    const activeSession = { id: "live", status: "live" };
+    const server = {
+      cdpService: { registerPlugin: () => undefined },
+      sessionService: { activeSession, endSession },
+    } as unknown as FastifyInstance;
+    const host = (
+      createCommandEngine(server, { endSession: hostEnd }) as unknown as { host: EngineHost }
+    ).host;
+
+    await host.endSession("live");
+
+    expect(hostEnd).toHaveBeenCalledExactlyOnceWith("live");
+    expect(endSession).not.toHaveBeenCalled();
+  });
 });

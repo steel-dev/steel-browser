@@ -68,6 +68,9 @@ export interface SteelBrowserConfig {
     maxBytes: number;
   };
   apiReference?: boolean;
+  // How the commands engine ends a live session. Lets a host that embeds steel-browser route
+  // the end through its own shutdown path. Omitted, the session service ends it directly.
+  endSession?: (sessionId: string) => Promise<void>;
 }
 
 const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastify, opts) => {
@@ -94,7 +97,10 @@ const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastif
   const commands = env.ENABLE_COMMANDS_API
     ? await import("./modules/commands/commands.routes.js")
     : null;
-  fastify.decorate("commandEngine", commands ? commands.createCommandEngine(fastify) : null);
+  fastify.decorate(
+    "commandEngine",
+    commands ? commands.createCommandEngine(fastify, { endSession: opts.endSession }) : null,
+  );
   fastify.decorate(
     "recordingService",
     opts.recording ? new RecordingService(opts.recording.maxBytes) : null,

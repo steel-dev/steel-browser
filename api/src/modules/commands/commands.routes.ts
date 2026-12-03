@@ -6,15 +6,27 @@ import { FileService } from "../../services/file.service.js";
 import { $ref } from "../../plugins/schemas.js";
 import { quickActionsDone } from "./commands.guard.js";
 
-export function createCommandEngine(server: FastifyInstance): CommandEngine {
+export type CommandEngineOverrides = {
+  // Lets a host that embeds steel-browser end the session through its own shutdown path.
+  // Omitted, the engine ends the session through the session service.
+  endSession?: (sessionId: string) => Promise<void>;
+};
+
+export function createCommandEngine(
+  server: FastifyInstance,
+  overrides: CommandEngineOverrides = {},
+): CommandEngine {
   const engine: CommandEngine = new CommandEngine({
     browser: () => server.cdpService.getBrowserInstance(),
     waitForPageSetup: (page) => server.cdpService.waitForPageSetup(page),
     endSession: async (id) => {
       const session = server.sessionService.activeSession;
-      if (session.id === id && session.status === "live") {
-        await server.sessionService.endSession();
+      if (session.id !== id || session.status !== "live") return;
+      if (overrides.endSession) {
+        await overrides.endSession(id);
+        return;
       }
+      await server.sessionService.endSession();
     },
     filesRoot: () => FileService.getInstance().getBaseFilesPath(),
     released: (id) => {
