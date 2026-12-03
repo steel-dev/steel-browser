@@ -31,6 +31,10 @@ vi.mock("../timezone-fetcher.service.js", () => ({
     getTimezone() {
       return Promise.resolve("UTC");
     }
+
+    getTimezoneResult() {
+      return Promise.resolve({ timezone: "UTC" });
+    }
   },
 }));
 
@@ -255,6 +259,45 @@ describe("CDPService lifecycle hook ownership", () => {
     expect(service.getBrowserInstance()).not.toBe(browser);
     expect(service.getLaunchConfig()?.runtimeSettingsApplied).toBeUndefined();
     expect(preparePage).toHaveBeenCalledOnce();
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("compares the next launch against the timezone a reuse policy applied", async () => {
+    const { service } = lifecycleFixture();
+    service.setReusePolicy({ canReuse: () => true, prepare: vi.fn() });
+    const browser = await service.launch({
+      options: { headless: false },
+      timezone: Promise.resolve("UTC"),
+    });
+
+    await service.startNewSession({
+      ...service.getLaunchConfig()!,
+      timezone: Promise.resolve("Asia/Tokyo"),
+      extra: { session: { id: "reused" } },
+    });
+    expect(service.getBrowserInstance()).toBe(browser);
+
+    service.setReusePolicy({ canReuse: () => false, prepare: vi.fn() });
+    await service.startNewSession({
+      ...service.getLaunchConfig()!,
+      extra: { session: { id: "relaunch" } },
+    });
+
+    expect(service.getBrowserInstance()).not.toBe(browser);
+    expect(service.getLastLaunchOutcome()).toEqual({ reused: false, mismatches: ["unknown"] });
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("reuses the idle browser when a launch hook adds metadata", async () => {
+    const { service } = lifecycleFixture();
+    service.registerLaunchHook((config) => {
+      config.extra = { ...config.extra, idle: { tag: "metadata" } };
+    });
+    const browser = await service.launch();
+
+    await expect(service.launch()).resolves.toBe(browser);
+
+    expect(puppeteer.launch).toHaveBeenCalledOnce();
     await service.shutdown(ShutdownReason.SESSION_END);
   });
 
@@ -610,6 +653,130 @@ describe("CDPService default proxy", () => {
     await service.launch();
 
     expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+  });
+
+  test("takes the reuse snapshot before a default proxy set in the next microtask", async () => {
+    const { service } = lifecycleFixture();
+
+    const launching = service.launch();
+    void Promise.resolve().then(() => service.setDefaultProxyUrl("http://default-proxy:8000"));
+    await launching;
+
+    expect(service.getDefaultProxyUrl()).toBe("http://default-proxy:8000");
+    expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+  });
+
+  test("keeps a launch hook's proxy across the post-session relaunch without a default", async () => {
+    const { service } = lifecycleFixture();
+    service.registerLaunchHook((config) => {
+      config.options.proxyUrl = "http://hook-proxy:8000";
+    });
+
+    await service.launch();
+    expect(launchedArgs()).toContain("--proxy-server=http://hook-proxy:8000");
+
+    await service.endSession();
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(launchedArgs()).toContain("--proxy-server=http://hook-proxy:8000");
+  });
+
+  test("keeps a first-launch hook's proxy when the lookup fails and no default is set", async () => {
+    const { service } = lifecycleFixture();
+    let firstLaunch = true;
+    service.registerLaunchHook((config) => {
+      if (firstLaunch) {
+        firstLaunch = false;
+        config.options.proxyUrl = "http://hook-proxy:8000";
+      }
+    });
+    const getTimezoneResult = vi
+      .spyOn(
+        (
+          service as unknown as {
+            timezoneFetcher: { getTimezoneResult: () => Promise<unknown> };
+          }
+        ).timezoneFetcher,
+        "getTimezoneResult",
+      )
+      .mockResolvedValue({ timezone: null, error: "unavailable" });
+
+    await service.launch();
+    await service.endSession();
+
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(launchedArgs()).toContain("--proxy-server=http://hook-proxy:8000");
+    expect(getTimezoneResult).not.toHaveBeenCalled();
+  });
+
+  test("lets a session that starts during the boot launch lookup keep its browser", async () => {
+    const { service } = lifecycleFixture();
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+    const fetcher = (
+      service as unknown as {
+        timezoneFetcher: {
+          getTimezoneResult: (...args: unknown[]) => Promise<{ timezone: string | null }>;
+        };
+      }
+    ).timezoneFetcher;
+    const lookup = Promise.withResolvers<{ timezone: string | null }>();
+    const started = Promise.withResolvers<void>();
+    vi.spyOn(fetcher, "getTimezoneResult").mockImplementationOnce(() => {
+      started.resolve();
+      return lookup.promise;
+    });
+
+    const idle = service.launchIdleBrowser();
+    await started.promise;
+    const session = service.startNewSession({
+      options: {},
+      extra: { session: { id: "during-boot" } },
+    });
+    lookup.resolve({ timezone: "UTC" });
+    const [, sessionBrowser] = await Promise.all([idle, session]);
+
+    expect(service.getBrowserInstance()).toBe(sessionBrowser);
+    expect(sessionBrowser.close).not.toHaveBeenCalled();
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("lets a session that starts during the endSession lookup keep its browser", async () => {
+    const { service } = lifecycleFixture();
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+    await service.launch();
+    await service.startNewSession({
+      options: {},
+      timezone: Promise.resolve("UTC"),
+      extra: { session: { id: "before-end" } },
+    });
+
+    const fetcher = (
+      service as unknown as {
+        timezoneFetcher: {
+          getTimezoneResult: (...args: unknown[]) => Promise<{ timezone: string | null }>;
+        };
+      }
+    ).timezoneFetcher;
+    const lookup = Promise.withResolvers<{ timezone: string | null }>();
+    const started = Promise.withResolvers<void>();
+    vi.spyOn(fetcher, "getTimezoneResult").mockImplementationOnce(() => {
+      started.resolve();
+      return lookup.promise;
+    });
+
+    const ending = service.endSession();
+    await started.promise;
+    const session = service.startNewSession({
+      options: {},
+      timezone: Promise.resolve("UTC"),
+      extra: { session: { id: "during-end" } },
+    });
+    lookup.resolve({ timezone: "UTC" });
+    const sessionBrowser = await session;
+    await ending;
+
+    expect(service.getBrowserInstance()).toBe(sessionBrowser);
+    expect(sessionBrowser.close).not.toHaveBeenCalled();
+    await service.shutdown(ShutdownReason.SESSION_END);
   });
 
   test("relaunches an already-running browser when the default proxy is set", async () => {

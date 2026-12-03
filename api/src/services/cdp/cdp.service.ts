@@ -117,6 +117,7 @@ export class CDPService extends EventEmitter {
   private downloadSettings: CDPSession | null = null;
   private launchConfig?: BrowserLauncherOptions;
   private defaultLaunchConfig: BrowserLauncherOptions;
+  private defaultProxyUrl?: string;
   private currentSessionConfig: BrowserLauncherOptions | null;
   private shuttingDown: boolean;
   private defaultTimezone: string;
@@ -238,14 +239,15 @@ export class CDPService extends EventEmitter {
 
   /** Proxy served for launches that don't set their own proxy URL. */
   public setDefaultProxyUrl(proxyUrl?: string): void {
+    // Recorded separately from the launch config, which launch hooks may mutate.
+    this.defaultProxyUrl = proxyUrl;
     // Replace rather than mutate: the launch config may be the one describing
     // the browser that is already running.
     this.defaultLaunchConfig = {
       ...this.defaultLaunchConfig,
       options: { ...this.defaultLaunchConfig.options, proxyUrl },
       // The idle browser's timezone has to follow the same egress as its
-      // traffic, so look it up through the proxy instead of the direct path.
-      // Resolved once here; endSession's relaunch reuses this promise.
+      // traffic; launches that don't re-resolve it reuse this promise.
       timezone: proxyUrl
         ? this.timezoneFetcher.getTimezone(proxyUrl, this.defaultTimezone, { fresh: true })
         : this.coldStartTimezone,
@@ -253,7 +255,44 @@ export class CDPService extends EventEmitter {
   }
 
   public getDefaultProxyUrl(): string | undefined {
-    return this.defaultLaunchConfig.options.proxyUrl;
+    return this.defaultProxyUrl ?? this.defaultLaunchConfig.options.proxyUrl;
+  }
+
+  // Re-resolve the idle browser's egress timezone on its launch: a failed lookup
+  // must not leave Chrome proxied, and a changed upstream must be picked up.
+  private async resolveIdleLaunchConfig(
+    defaults: BrowserLauncherOptions,
+    proxyUrl: string,
+  ): Promise<BrowserLauncherOptions> {
+    // Run the direct lookup alongside the proxy lookup, as a session does.
+    const directTimezone = this.timezoneFetcher.getTimezone(undefined, this.defaultTimezone);
+    const lookup = await this.timezoneFetcher.getTimezoneResult(proxyUrl, { fresh: true });
+    if (lookup.timezone) {
+      return {
+        ...defaults,
+        options: { ...defaults.options, proxyUrl },
+        timezone: Promise.resolve(lookup.timezone),
+      };
+    }
+    return {
+      ...defaults,
+      options: { ...defaults.options, proxyUrl: undefined },
+      timezone: directTimezone,
+    };
+  }
+
+  /** Launches the idle browser, re-resolving its egress timezone while a default proxy is set. */
+  public launchIdleBrowser(directConfig?: BrowserLauncherOptions): Promise<Browser> {
+    // Only a proxy set through the setter triggers the fresh lookup; a launch
+    // hook's proxy keeps the plain launch path.
+    const proxyUrl = this.defaultProxyUrl;
+    if (!proxyUrl) {
+      return this.launch(directConfig);
+    }
+    // Snapshot once so a default changed during the lookup cannot pair the new
+    // proxy with the old proxy's timezone.
+    const defaults = this.defaultLaunchConfig;
+    return this.launchQueued(() => this.resolveIdleLaunchConfig(defaults, proxyUrl));
   }
 
   public setProxyWebSocketHandler(
@@ -292,6 +331,9 @@ export class CDPService extends EventEmitter {
     const mismatches = getReuseConfigMismatches(snapshot.config, this.launchConfig);
     if (snapshot.timezone !== this.browserTimezone) {
       mismatches.push("timezone");
+    }
+    if (mismatches.length === 0) {
+      mismatches.push("unknown");
     }
     this.lastLaunchOutcome = { reused: false, mismatches };
   }
@@ -816,7 +858,17 @@ export class CDPService extends EventEmitter {
     config?: BrowserLauncherOptions,
     retryOptions?: Partial<RetryOptions>,
   ): Promise<Browser> {
-    const operation = async () => {
+    return this.launchQueued(config, retryOptions);
+  }
+
+  private launchQueued(
+    configOrResolve:
+      | BrowserLauncherOptions
+      | undefined
+      | (() => BrowserLauncherOptions | undefined | Promise<BrowserLauncherOptions | undefined>),
+    retryOptions?: Partial<RetryOptions>,
+  ): Promise<Browser> {
+    const operation = async (config?: BrowserLauncherOptions) => {
       try {
         return await this.launchInternal(config);
       } catch (error) {
@@ -833,6 +885,10 @@ export class CDPService extends EventEmitter {
     };
 
     const launched = this.launchQueue.then(async () => {
+      // Only the idle path resolves its config. An ordinary launch must reach
+      // the reuse snapshot in the same turn, without waiting on a lookup.
+      const config =
+        typeof configOrResolve === "function" ? await configOrResolve() : configOrResolve;
       const snapshot: LaunchSnapshot = {
         instance: this.browserInstance,
         config: this.launchConfig,
@@ -851,7 +907,7 @@ export class CDPService extends EventEmitter {
           }
         }
         const result = await this.retryManager.executeWithRetry(
-          operation,
+          () => operation(config),
           "Browser Launch",
           retryOptions,
         );
@@ -954,7 +1010,7 @@ export class CDPService extends EventEmitter {
           );
           if (policy) {
             await this.closeRetainedPages(outgoingPages);
-            await this.launchConfig.timezone;
+            this.browserTimezone = await this.launchConfig.timezone;
           }
           abandon.signal.throwIfAborted();
 
@@ -1732,7 +1788,7 @@ export class CDPService extends EventEmitter {
     }
 
     // Relaunch the idle browser
-    await this.launch(this.defaultLaunchConfig);
+    await this.launchIdleBrowser(this.defaultLaunchConfig);
   }
 
   private async onDisconnect(): Promise<void> {

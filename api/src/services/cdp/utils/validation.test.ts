@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { getReuseConfigMismatches, isSimilarConfig } from "./validation.js";
-import type { BrowserLauncherOptions } from "../../../types/browser.js";
+import type { BrowserLauncherOptions, BrowserServerOptions } from "../../../types/browser.js";
 
 // Minimal valid config — only required field is `options`
 const base: BrowserLauncherOptions = { options: {} };
@@ -56,6 +56,163 @@ describe("getReuseConfigMismatches", () => {
       "dimensions",
     ]);
   });
+});
+
+describe("comparator field coverage", () => {
+  type FieldSpec =
+    | { kind: "compared"; next: BrowserLauncherOptions; mismatches: string[] }
+    | { kind: "ignored"; next: BrowserLauncherOptions }
+    | { kind: "outcome-only"; next: BrowserLauncherOptions };
+
+  // Compile-time exhaustive: a new field on either type fails to satisfy these
+  // records until it is classified.
+  const launcherFields = {
+    options: { kind: "nested" as const },
+    req: { kind: "ignored" as const, next: { ...base, req: {} as Request } },
+    stealth: { kind: "ignored" as const, next: { ...base, stealth: true } },
+    sessionContext: {
+      kind: "ignored" as const,
+      next: { ...base, sessionContext: { cookies: [] } },
+    },
+    userAgent: {
+      kind: "compared" as const,
+      next: { ...base, userAgent: "agent-b" },
+      mismatches: ["userAgent"],
+    },
+    extensions: {
+      kind: "compared" as const,
+      next: { ...base, extensions: ["/extensions/b"] },
+      mismatches: ["extensions"],
+    },
+    logSinkUrl: { kind: "ignored" as const, next: { ...base, logSinkUrl: "http://sink" } },
+    blockAds: {
+      kind: "compared" as const,
+      next: { ...base, blockAds: false },
+      mismatches: ["blockAds"],
+    },
+    fingerprint: {
+      kind: "ignored" as const,
+      next: { ...base, fingerprint: {} as BrowserLauncherOptions["fingerprint"] },
+    },
+    optimizeBandwidth: { kind: "ignored" as const, next: { ...base, optimizeBandwidth: true } },
+    customHeaders: {
+      kind: "ignored" as const,
+      next: { ...base, customHeaders: { "X-A": "1" } },
+    },
+    // timezone is compared by the launch outcome against the resolved value,
+    // so it is absent from the mismatch list by design.
+    timezone: {
+      kind: "outcome-only" as const,
+      next: { ...base, timezone: Promise.resolve("Asia/Tokyo") },
+    },
+    dimensions: {
+      kind: "compared" as const,
+      next: { ...base, dimensions: { width: 1280, height: 720 } },
+      mismatches: ["dimensions"],
+    },
+    userDataDir: {
+      kind: "compared" as const,
+      next: { ...base, userDataDir: "/data/b" },
+      mismatches: ["userDataDir"],
+    },
+    userPreferences: {
+      kind: "compared" as const,
+      next: { ...base, userPreferences: { a: 1 } },
+      mismatches: ["userPreferences"],
+    },
+    extra: { kind: "compared" as const, next: { ...base, extra: { a: 1 } }, mismatches: ["extra"] },
+    credentials: { kind: "ignored" as const, next: { ...base, credentials: {} } },
+    skipFingerprintInjection: {
+      kind: "compared" as const,
+      next: { ...base, skipFingerprintInjection: true },
+      mismatches: ["fingerprint"],
+    },
+    deviceConfig: {
+      kind: "compared" as const,
+      next: { ...base, deviceConfig: { device: "mobile" } },
+      mismatches: ["deviceConfig"],
+    },
+    fullscreen: { kind: "ignored" as const, next: { ...base, fullscreen: true } },
+    dangerouslyLogRequestDetails: {
+      kind: "ignored" as const,
+      next: { ...base, dangerouslyLogRequestDetails: true },
+    },
+    captureWorkerNetwork: {
+      kind: "ignored" as const,
+      next: { ...base, captureWorkerNetwork: true },
+    },
+    caCertificates: {
+      kind: "compared" as const,
+      next: { ...base, caCertificates: ["cert-b"] },
+      mismatches: ["caCertificates"],
+    },
+    runtimeSettingsApplied: {
+      kind: "ignored" as const,
+      next: { ...base, runtimeSettingsApplied: true },
+    },
+  } satisfies Record<keyof BrowserLauncherOptions, FieldSpec | { kind: "nested" }>;
+
+  const optionFields = {
+    args: { kind: "compared" as const, next: { options: { args: ["--a"] } }, mismatches: ["args"] },
+    disableFeatures: {
+      kind: "compared" as const,
+      next: { options: { disableFeatures: ["A"] } },
+      mismatches: ["disableFeatures"],
+    },
+    runtimeExtensions: {
+      kind: "compared" as const,
+      next: { options: { runtimeExtensions: true } },
+      mismatches: ["runtimeExtensions"],
+    },
+    chromiumSandbox: { kind: "ignored" as const, next: { options: { chromiumSandbox: true } } },
+    devtools: { kind: "ignored" as const, next: { options: { devtools: true } } },
+    downloadsPath: { kind: "ignored" as const, next: { options: { downloadsPath: "/tmp/x" } } },
+    headless: {
+      kind: "compared" as const,
+      next: { options: { headless: false } },
+      mismatches: ["headless"],
+    },
+    ignoreDefaultArgs: {
+      kind: "ignored" as const,
+      next: { options: { ignoreDefaultArgs: true } },
+    },
+    proxyUrl: {
+      kind: "compared" as const,
+      next: { options: { proxyUrl: "http://proxy:3128" } },
+      mismatches: ["proxyUrl"],
+    },
+    timeout: { kind: "ignored" as const, next: { options: { timeout: 1 } } },
+    tracesDir: { kind: "ignored" as const, next: { options: { tracesDir: "/tmp/traces" } } },
+  } satisfies Record<keyof BrowserServerOptions, FieldSpec>;
+
+  async function assertField(spec: FieldSpec) {
+    if (spec.kind === "compared") {
+      expect(getReuseConfigMismatches(base, spec.next)).toEqual(spec.mismatches);
+      expect(await isSimilarConfig(base, spec.next)).toBe(false);
+    } else if (spec.kind === "outcome-only") {
+      expect(getReuseConfigMismatches(base, spec.next)).toEqual([]);
+      expect(await isSimilarConfig(base, spec.next)).toBe(false);
+    } else {
+      expect(getReuseConfigMismatches(base, spec.next)).toEqual([]);
+      expect(await isSimilarConfig(base, spec.next)).toBe(true);
+    }
+    expect(getReuseConfigMismatches(base, { ...base })).toEqual([]);
+    expect(await isSimilarConfig(base, { ...base })).toBe(true);
+  }
+
+  it.each(Object.entries(launcherFields).filter(([, spec]) => spec.kind !== "nested"))(
+    "both comparators agree on a %s change",
+    async (_field, spec) => {
+      await assertField(spec as FieldSpec);
+    },
+  );
+
+  it.each(Object.entries(optionFields))(
+    "both comparators agree on an options.%s change",
+    async (_field, spec) => {
+      await assertField(spec);
+    },
+  );
 });
 
 describe("isSimilarConfig", () => {

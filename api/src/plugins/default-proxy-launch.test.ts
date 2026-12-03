@@ -4,6 +4,7 @@ import puppeteer, { type Browser } from "puppeteer-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getExtensionPaths } from "../utils/extensions.js";
 import { SessionService } from "../services/session.service.js";
+import { ShutdownReason } from "../services/cdp/plugins/core/base-plugin.js";
 import browserInstancePlugin from "./browser.js";
 import browserWebSocket from "./browser-socket/browser-socket.js";
 
@@ -99,6 +100,7 @@ it("applies the configured default proxy to the boot launch", async () => {
   timezone.getTimezone.mockImplementation(async (proxyUrl?: string) =>
     proxyUrl ? "Asia/Tokyo" : "Pacific/Kiritimati",
   );
+  timezone.getTimezoneResult.mockResolvedValue({ timezone: "Asia/Tokyo" });
   const fastify = Fastify();
 
   await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
@@ -110,12 +112,33 @@ it("applies the configured default proxy to the boot launch", async () => {
       fresh: true,
     },
   );
+  expect(timezone.getTimezoneResult).toHaveBeenCalledWith("http://default-proxy:8000", {
+    fresh: true,
+  });
   expect(puppeteer.launch).toHaveBeenCalledTimes(1);
   expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
   // The timezone Chrome launches with must be the one the configuration stores,
   // which is the timezone resolved through the default proxy.
   expect(await fastify.cdpService.getLaunchConfig()!.timezone).toBe("Asia/Tokyo");
   expect(launchedTz()).toBe("Asia/Tokyo");
+
+  await fastify.close();
+});
+
+it("boots direct with the direct timezone when the default proxy lookup fails", async () => {
+  timezone.getTimezone.mockImplementation(async (proxyUrl?: string) =>
+    proxyUrl ? "Asia/Tokyo" : "America/New_York",
+  );
+  timezone.getTimezoneResult.mockResolvedValue({ timezone: null, error: "unavailable" });
+  const fastify = Fastify();
+
+  await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
+
+  expect(puppeteer.launch).toHaveBeenCalledTimes(1);
+  expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+  expect(launchedTz()).toBe("America/New_York");
+  expect(fastify.cdpService.getLaunchConfig()?.options.proxyUrl).toBeUndefined();
+  expect(fastify.cdpService.getDefaultProxyUrl()).toBe("http://default-proxy:8000");
 
   await fastify.close();
 });
@@ -130,6 +153,7 @@ it("leaves the boot launch unchanged when no default proxy is configured", async
   expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
   expect(await fastify.cdpService.getLaunchConfig()!.timezone).toBe("Pacific/Kiritimati");
   expect(launchedTz()).toBe("Pacific/Kiritimati");
+  expect(timezone.getTimezoneResult).not.toHaveBeenCalled();
 
   await fastify.close();
 });
@@ -163,10 +187,10 @@ it("reports the proxy and timezone fields when a failed lookup relaunches direct
   timezone.getTimezone.mockImplementation(async (proxyUrl?: string) =>
     proxyUrl ? "Asia/Tokyo" : "America/New_York",
   );
-  timezone.getTimezoneResult.mockResolvedValue({ timezone: null, error: "unavailable" });
   const fastify = Fastify();
   await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
   const sessionService = sessionServiceFor(fastify);
+  timezone.getTimezoneResult.mockResolvedValue({ timezone: null, error: "unavailable" });
 
   await sessionService.startSession({
     credentials: {},
@@ -180,6 +204,92 @@ it("reports the proxy and timezone fields when a failed lookup relaunches direct
     reused: false,
     mismatches: ["proxyUrl", "timezone"],
   });
+
+  await fastify.close();
+});
+
+it("relaunches the idle browser direct when the lookup fails at session end", async () => {
+  timezone.getTimezone.mockImplementation(async (proxyUrl?: string) =>
+    proxyUrl ? "Asia/Tokyo" : "America/New_York",
+  );
+  const fastify = Fastify();
+  await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
+  const sessionService = sessionServiceFor(fastify);
+
+  await sessionService.startSession({
+    credentials: {},
+    timezone: "UTC",
+    deviceConfig: { device: "desktop" },
+    dimensions: { width: 1920, height: 1080 },
+  } as never);
+  expect(puppeteer.launch).toHaveBeenCalledTimes(1);
+
+  timezone.getTimezoneResult.mockResolvedValue({ timezone: null, error: "unavailable" });
+  await sessionService.endSession();
+
+  expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+  expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
+  expect(launchedTz()).toBe("America/New_York");
+  expect(fastify.cdpService.getDefaultProxyUrl()).toBe("http://default-proxy:8000");
+
+  await fastify.close();
+});
+
+it("uses a changed upstream timezone for the idle browser's relaunch", async () => {
+  const fastify = Fastify();
+  await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
+  const sessionService = sessionServiceFor(fastify);
+
+  await sessionService.startSession({
+    credentials: {},
+    timezone: "UTC",
+    deviceConfig: { device: "desktop" },
+    dimensions: { width: 1920, height: 1080 },
+  } as never);
+  expect(puppeteer.launch).toHaveBeenCalledTimes(1);
+
+  timezone.getTimezoneResult.mockResolvedValue({ timezone: "Europe/Berlin" });
+  await sessionService.endSession();
+
+  expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+  expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+  expect(launchedTz()).toBe("Europe/Berlin");
+  expect(await fastify.cdpService.getLaunchConfig()!.timezone).toBe("Europe/Berlin");
+
+  await fastify.close();
+});
+
+it("pairs the launched proxy with its own timezone when the default changes mid-lookup", async () => {
+  const fastify = Fastify();
+  await boot(fastify, { defaultProxyUrl: "http://default-proxy:8000" });
+  await fastify.cdpService.shutdown(ShutdownReason.SESSION_END);
+  vi.mocked(puppeteer.launch).mockClear();
+
+  let releaseLookup!: (result: { timezone: string }) => void;
+  let startLookup!: () => void;
+  const started = new Promise<void>((resolve) => {
+    startLookup = resolve;
+  });
+  const lookup = new Promise<{ timezone: string }>((resolve) => {
+    releaseLookup = resolve;
+  });
+  timezone.getTimezoneResult.mockImplementation((proxyUrl?: string) => {
+    if (proxyUrl === "http://default-proxy:8000") {
+      startLookup();
+      return lookup;
+    }
+    return Promise.resolve({ timezone: "Europe/Berlin" });
+  });
+
+  const pending = fastify.cdpService.launchIdleBrowser();
+  await started;
+  fastify.cdpService.setDefaultProxyUrl("http://new-default-proxy:8000");
+  releaseLookup({ timezone: "Asia/Tokyo" });
+  await pending;
+
+  expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+  expect(launchedTz()).toBe("Asia/Tokyo");
+  expect(fastify.cdpService.getDefaultProxyUrl()).toBe("http://new-default-proxy:8000");
 
   await fastify.close();
 });

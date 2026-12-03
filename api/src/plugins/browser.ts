@@ -77,7 +77,7 @@ const browserInstancePlugin: FastifyPluginAsync<{ defaultProxyUrl?: string }> = 
 
   fastify.addHook("onListen", async function () {
     this.log.info("Launching default browser...");
-    await cdpService.launch();
+    await cdpService.launchIdleBrowser();
   });
 };
 
