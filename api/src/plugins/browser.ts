@@ -57,9 +57,7 @@ const browserInstancePlugin: FastifyPluginAsync<{ defaultProxyUrl?: string }> = 
 
   const cdpService = new CDPService({}, fastify.log, storage, enableConsoleLogging);
   // Applied before the eager launch below so the first browser starts with it.
-  if (options?.defaultProxyUrl) {
-    cdpService.setDefaultProxyUrl(options.defaultProxyUrl);
-  }
+  cdpService.setDefaultProxyUrl(options?.defaultProxyUrl);
 
   fastify.decorate("cdpService", cdpService);
   fastify.decorate(
@@ -77,7 +75,7 @@ const browserInstancePlugin: FastifyPluginAsync<{ defaultProxyUrl?: string }> = 
 
   fastify.addHook("onListen", async function () {
     this.log.info("Launching default browser...");
-    await cdpService.launchIdleBrowser();
+    await cdpService.launch();
   });
 };
 

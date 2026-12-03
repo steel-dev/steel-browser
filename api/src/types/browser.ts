@@ -81,11 +81,6 @@ export type BrowserEvent = {
   timestamp: Date;
 };
 
-export interface LaunchOutcome {
-  reused: boolean;
-  mismatches: string[];
-}
-
 export interface SessionReusePolicy {
   canReuse(
     current: BrowserLauncherOptions,

@@ -143,38 +143,15 @@ export class SessionService {
       caCertificates,
     } = options;
 
-    const defaultProxyUrl = proxyUrl ? undefined : this.cdpService.getDefaultProxyUrl();
-    let useDefaultProxyUrl = !!defaultProxyUrl;
-
     // start fetching timezone as early as possible
     let timezonePromise: Promise<string>;
     if (options.timezone) {
       timezonePromise = Promise.resolve(options.timezone);
     } else {
-      const fallbackTimezone =
-        env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone;
-      if (proxyUrl) {
-        timezonePromise = this.timezoneFetcher.getTimezone(proxyUrl, fallbackTimezone);
-      } else if (defaultProxyUrl) {
-        // Run the direct lookup alongside the proxy lookup so a fallback never
-        // adds a second wait; getTimezone always resolves with a fallback.
-        const directTimezone = this.timezoneFetcher.getTimezone(undefined, fallbackTimezone);
-        // A default proxy URL is stable while its upstream can change, so never
-        // share an in-flight lookup between sessions through it.
-        const lookup = await this.timezoneFetcher.getTimezoneResult(defaultProxyUrl, {
-          fresh: true,
-        });
-        if (lookup.timezone) {
-          timezonePromise = Promise.resolve(lookup.timezone);
-        } else {
-          // The lookup gave no timezone for the default proxy's egress, so
-          // launch this session direct: its IP and timezone still match.
-          useDefaultProxyUrl = false;
-          timezonePromise = directTimezone;
-        }
-      } else {
-        timezonePromise = this.timezoneFetcher.getTimezone(undefined, fallbackTimezone);
-      }
+      timezonePromise = this.timezoneFetcher.getTimezone(
+        proxyUrl,
+        env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone,
+      );
     }
 
     // If dimensions not provided, get from CDP service
@@ -240,8 +217,7 @@ export class SessionService {
     const browserLauncherOptions: BrowserLauncherOptions = {
       options: {
         headless: headless ?? env.CHROME_HEADLESS,
-        proxyUrl:
-          this.activeSession.proxyServer?.url ?? (useDefaultProxyUrl ? defaultProxyUrl : undefined),
+        proxyUrl: this.activeSession.proxyServer?.url,
       },
       sessionContext,
       userAgent,
@@ -359,10 +335,5 @@ export class SessionService {
 
   public setProxyFactory(factory: ProxyFactory) {
     this.proxyFactory = factory;
-  }
-
-  /** Proxy used for sessions and idle launches that don't set their own proxy URL. */
-  public setDefaultProxyUrl(proxyUrl?: string) {
-    this.cdpService.setDefaultProxyUrl(proxyUrl);
   }
 }

@@ -385,41 +385,6 @@ async function scrapePdf(buffer: ReturnType<typeof onePagePdf>) {
   return { log, reply };
 }
 
-describe("scrape PDF egress", () => {
-  it("fetches through the session's default proxy when it has no proxy of its own", async () => {
-    vi.mocked(fetchPdf).mockResolvedValue({
-      buffer: onePagePdf(),
-      status: 200,
-      headers: {},
-      contentType: "application/pdf",
-    });
-    const browserService = {
-      isRunning: () => true,
-      getPrimaryPage: vi.fn().mockResolvedValue({}),
-      getLaunchConfig: () => ({ options: { proxyUrl: "http://default-proxy:8000" } }),
-      waitForPageSetup: vi.fn().mockResolvedValue(undefined),
-      refreshPrimaryPage: vi.fn().mockResolvedValue(undefined),
-    };
-    const sessionService = { activeSession: {} };
-    const reply = { code: vi.fn().mockReturnThis(), send: vi.fn() };
-    const request = { body: { url: "https://docs.test/report.pdf" }, log: { info: vi.fn() } };
-
-    await handleScrape(
-      sessionService as never,
-      browserService as never,
-      request as never,
-      reply as never,
-    );
-
-    expect(reply.code).not.toHaveBeenCalled();
-    expect(fetchPdf).toHaveBeenCalledWith(
-      expect.anything(),
-      "https://docs.test/report.pdf",
-      expect.objectContaining({ proxyUrl: "http://default-proxy:8000" }),
-    );
-  });
-});
-
 describe("scrape PDF phase log", () => {
   it("logs download time, conversion time and size", async () => {
     const pdf = onePagePdf();

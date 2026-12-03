@@ -27,7 +27,7 @@ import { env } from "../../env.js";
 import { loadFingerprintScript } from "../../scripts/index.js";
 import { traceable, tracer } from "../../telemetry/tracer.js";
 import { BrowserEventType, BrowserLauncherOptions, EmitEvent } from "../../types/index.js";
-import type { LaunchOutcome, SessionReusePolicy } from "../../types/browser.js";
+import type { SessionReusePolicy } from "../../types/browser.js";
 import {
   tryParseUrl,
   isAdRequest,
@@ -78,12 +78,7 @@ import {
 } from "./errors/launch-errors.js";
 import { BasePlugin, ShutdownReason } from "./plugins/core/base-plugin.js";
 import { PluginManager } from "./plugins/core/plugin-manager.js";
-import {
-  getReuseConfigMismatches,
-  isSimilarConfig,
-  validateLaunchConfig,
-  validateTimezone,
-} from "./utils/validation.js";
+import { isSimilarConfig, validateLaunchConfig, validateTimezone } from "./utils/validation.js";
 import { TargetInstrumentationManager } from "./instrumentation/target-manager.js";
 import {
   createBrowserLogger as createInstrumentationLogger,
@@ -95,12 +90,6 @@ import { collectSessionData, mergePageStorage, type PagesStorage } from "./utils
 import { TimezoneFetcher } from "../timezone-fetcher.service.js";
 
 const LAUNCH_TIMEOUT_MS = 60_000;
-
-interface LaunchSnapshot {
-  instance: Browser | null;
-  config?: BrowserLauncherOptions;
-  timezone?: string;
-}
 
 export class CDPService extends EventEmitter {
   private logger: FastifyBaseLogger;
@@ -117,7 +106,6 @@ export class CDPService extends EventEmitter {
   private downloadSettings: CDPSession | null = null;
   private launchConfig?: BrowserLauncherOptions;
   private defaultLaunchConfig: BrowserLauncherOptions;
-  private defaultProxyUrl?: string;
   private currentSessionConfig: BrowserLauncherOptions | null;
   private shuttingDown: boolean;
   private defaultTimezone: string;
@@ -129,16 +117,12 @@ export class CDPService extends EventEmitter {
   private retryManager: RetryManager;
   private targetInstrumentationManager: TargetInstrumentationManager;
   private instrumentationLogger: BrowserLogger;
-  private timezoneFetcher: TimezoneFetcher;
-  private coldStartTimezone: Promise<string>;
 
   private blockedHosts: string[] = [];
   private compiledUrlPatterns: RegExp[] = [];
   private pageSetups = new Map<string, Promise<void>>();
   private launchQueue: Promise<unknown> = Promise.resolve();
   private reusePolicy?: SessionReusePolicy;
-  private lastLaunchOutcome: LaunchOutcome | null = null;
-  private browserTimezone?: string;
   private sessionPageSettings = new WeakMap<Page, Promise<void>>();
   private readonly preparationContext = new AsyncLocalStorage<AbortSignal>();
   private readonly browsersRequiringRelaunch = new WeakSet<Browser>();
@@ -183,8 +167,8 @@ export class CDPService extends EventEmitter {
     this.shuttingDown = false;
 
     // Initialize timezone fetcher for cold start
-    this.timezoneFetcher = new TimezoneFetcher(logger);
-    this.coldStartTimezone = this.timezoneFetcher.getTimezone(undefined, this.defaultTimezone);
+    const timezoneFetcher = new TimezoneFetcher(logger);
+    const coldStartTimezone = timezoneFetcher.getTimezone(undefined, this.defaultTimezone);
 
     this.defaultLaunchConfig = {
       options: {
@@ -195,7 +179,7 @@ export class CDPService extends EventEmitter {
       blockAds: true,
       extensions: [],
       userDataDir: env.CHROME_USER_DATA_DIR || path.join(os.tmpdir(), "steel-chrome"),
-      timezone: this.coldStartTimezone,
+      timezone: coldStartTimezone,
       userPreferences: {
         plugins: {
           always_open_pdf_externally: true,
@@ -239,60 +223,15 @@ export class CDPService extends EventEmitter {
 
   /** Proxy served for launches that don't set their own proxy URL. */
   public setDefaultProxyUrl(proxyUrl?: string): void {
-    // Recorded separately from the launch config, which launch hooks may mutate.
-    this.defaultProxyUrl = proxyUrl;
-    // Replace rather than mutate: the launch config may be the one describing
-    // the browser that is already running.
+    // Replace rather than mutate: the launch config may describe the running browser.
     this.defaultLaunchConfig = {
       ...this.defaultLaunchConfig,
       options: { ...this.defaultLaunchConfig.options, proxyUrl },
-      // The idle browser's timezone has to follow the same egress as its
-      // traffic; launches that don't re-resolve it reuse this promise.
-      timezone: proxyUrl
-        ? this.timezoneFetcher.getTimezone(proxyUrl, this.defaultTimezone, { fresh: true })
-        : this.coldStartTimezone,
     };
   }
 
   public getDefaultProxyUrl(): string | undefined {
-    return this.defaultProxyUrl ?? this.defaultLaunchConfig.options.proxyUrl;
-  }
-
-  // Re-resolve the idle browser's egress timezone on its launch: a failed lookup
-  // must not leave Chrome proxied, and a changed upstream must be picked up.
-  private async resolveIdleLaunchConfig(
-    defaults: BrowserLauncherOptions,
-    proxyUrl: string,
-  ): Promise<BrowserLauncherOptions> {
-    // Run the direct lookup alongside the proxy lookup, as a session does.
-    const directTimezone = this.timezoneFetcher.getTimezone(undefined, this.defaultTimezone);
-    const lookup = await this.timezoneFetcher.getTimezoneResult(proxyUrl, { fresh: true });
-    if (lookup.timezone) {
-      return {
-        ...defaults,
-        options: { ...defaults.options, proxyUrl },
-        timezone: Promise.resolve(lookup.timezone),
-      };
-    }
-    return {
-      ...defaults,
-      options: { ...defaults.options, proxyUrl: undefined },
-      timezone: directTimezone,
-    };
-  }
-
-  /** Launches the idle browser, re-resolving its egress timezone while a default proxy is set. */
-  public launchIdleBrowser(directConfig?: BrowserLauncherOptions): Promise<Browser> {
-    // Only a proxy set through the setter triggers the fresh lookup; a launch
-    // hook's proxy keeps the plain launch path.
-    const proxyUrl = this.defaultProxyUrl;
-    if (!proxyUrl) {
-      return this.launch(directConfig);
-    }
-    // Snapshot once so a default changed during the lookup cannot pair the new
-    // proxy with the old proxy's timezone.
-    const defaults = this.defaultLaunchConfig;
-    return this.launchQueued(() => this.resolveIdleLaunchConfig(defaults, proxyUrl));
+    return this.defaultLaunchConfig.options.proxyUrl;
   }
 
   public setProxyWebSocketHandler(
@@ -307,35 +246,6 @@ export class CDPService extends EventEmitter {
 
   public getBrowserInstance(): Browser | null {
     return this.browserInstance;
-  }
-
-  /** What the most recent launch actually did, or null when there has been none. */
-  public getLastLaunchOutcome(): LaunchOutcome | null {
-    return this.lastLaunchOutcome
-      ? {
-          reused: this.lastLaunchOutcome.reused,
-          mismatches: [...this.lastLaunchOutcome.mismatches],
-        }
-      : null;
-  }
-
-  private publishLaunchOutcome(snapshot: LaunchSnapshot): void {
-    if (!snapshot.instance) {
-      this.lastLaunchOutcome = { reused: false, mismatches: ["no-instance"] };
-      return;
-    }
-    if (this.browserInstance === snapshot.instance) {
-      this.lastLaunchOutcome = { reused: true, mismatches: [] };
-      return;
-    }
-    const mismatches = getReuseConfigMismatches(snapshot.config, this.launchConfig);
-    if (snapshot.timezone !== this.browserTimezone) {
-      mismatches.push("timezone");
-    }
-    if (mismatches.length === 0) {
-      mismatches.push("unknown");
-    }
-    this.lastLaunchOutcome = { reused: false, mismatches };
   }
 
   public getLaunchConfig(): BrowserLauncherOptions | undefined {
@@ -786,10 +696,6 @@ export class CDPService extends EventEmitter {
   @traceable
   public async shutdown(reason: ShutdownReason): Promise<void> {
     this.shuttingDown = true;
-    // A mode switch hands the browser to Selenium, which has no CDP reuse decision.
-    if (reason === ShutdownReason.MODE_SWITCH) {
-      this.lastLaunchOutcome = null;
-    }
     this.logger.info(`[CDPService] Shutting down and cleaning up resources (reason: ${reason})`);
     this.chromeSessionService.invalidate();
 
@@ -858,17 +764,7 @@ export class CDPService extends EventEmitter {
     config?: BrowserLauncherOptions,
     retryOptions?: Partial<RetryOptions>,
   ): Promise<Browser> {
-    return this.launchQueued(config, retryOptions);
-  }
-
-  private launchQueued(
-    configOrResolve:
-      | BrowserLauncherOptions
-      | undefined
-      | (() => BrowserLauncherOptions | undefined | Promise<BrowserLauncherOptions | undefined>),
-    retryOptions?: Partial<RetryOptions>,
-  ): Promise<Browser> {
-    const operation = async (config?: BrowserLauncherOptions) => {
+    const operation = async () => {
       try {
         return await this.launchInternal(config);
       } catch (error) {
@@ -885,38 +781,16 @@ export class CDPService extends EventEmitter {
     };
 
     const launched = this.launchQueue.then(async () => {
-      // Only the idle path resolves its config. An ordinary launch must reach
-      // the reuse snapshot in the same turn, without waiting on a lookup.
-      const config =
-        typeof configOrResolve === "function" ? await configOrResolve() : configOrResolve;
-      const snapshot: LaunchSnapshot = {
-        instance: this.browserInstance,
-        config: this.launchConfig,
-        timezone: this.browserTimezone,
-      };
-      try {
-        if (
-          this.browserInstance &&
-          this.reusePolicy &&
-          this.isReadyForReuse(this.browserInstance)
-        ) {
-          const reused = await this.launchInternal(config, this.reusePolicy);
-          if (reused) {
-            this.publishLaunchOutcome(snapshot);
-            return reused;
-          }
-        }
-        const result = await this.retryManager.executeWithRetry(
-          () => operation(config),
-          "Browser Launch",
-          retryOptions,
-        );
-        this.publishLaunchOutcome(snapshot);
-        return result.result;
-      } catch (error) {
-        this.lastLaunchOutcome = null;
-        throw error;
+      if (this.browserInstance && this.reusePolicy && this.isReadyForReuse(this.browserInstance)) {
+        const reused = await this.launchInternal(config, this.reusePolicy);
+        if (reused) return reused;
       }
+      const result = await this.retryManager.executeWithRetry(
+        operation,
+        "Browser Launch",
+        retryOptions,
+      );
+      return result.result;
     });
     this.launchQueue = launched.catch(() => undefined);
     return launched;
@@ -1010,7 +884,7 @@ export class CDPService extends EventEmitter {
           );
           if (policy) {
             await this.closeRetainedPages(outgoingPages);
-            this.browserTimezone = await this.launchConfig.timezone;
+            await this.launchConfig.timezone;
           }
           abandon.signal.throwIfAborted();
 
@@ -1232,14 +1106,11 @@ export class CDPService extends EventEmitter {
         );
 
         let timezone = this.defaultTimezone;
-        // The config describing this browser (including the default config used
-        // when none is passed) also supplies its timezone, so the launched and
-        // stored values cannot disagree.
-        if (this.launchConfig?.timezone) {
+        if (config?.timezone) {
           const validatedTimezone = await executeOptional(
             this.logger,
             async () => {
-              const tz = await validateTimezone(this.logger, this.launchConfig!.timezone!);
+              const tz = await validateTimezone(this.logger, config.timezone!);
               this.logger.info(`Resolved and validated timezone: ${tz}`);
               return tz;
             },
@@ -1409,7 +1280,6 @@ export class CDPService extends EventEmitter {
           abandon.signal.throwIfAborted();
         }
         this.browserInstance = browser;
-        this.browserTimezone = timezone;
         this.ownBrowserPid = browser.process()?.pid;
 
         // Plugin notifications - catch individual plugin errors
@@ -1788,7 +1658,7 @@ export class CDPService extends EventEmitter {
     }
 
     // Relaunch the idle browser
-    await this.launchIdleBrowser(this.defaultLaunchConfig);
+    await this.launch(this.defaultLaunchConfig);
   }
 
   private async onDisconnect(): Promise<void> {

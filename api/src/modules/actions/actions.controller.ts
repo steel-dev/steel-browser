@@ -32,13 +32,8 @@ async function closeEphemeralContext(context: BrowserContext | null): Promise<vo
 function pageProxyUrl(
   sessionService: SessionService,
   proxy: IProxyServer | null,
-  browserService: CDPService,
 ): string | undefined {
-  return (
-    proxy?.url ??
-    sessionService.activeSession?.proxyServer?.url ??
-    browserService.getLaunchConfig()?.options?.proxyUrl
-  );
+  return proxy?.url ?? sessionService.activeSession?.proxyServer?.url;
 }
 
 export function pageLoadTimeLeft(navigationMs: number): number {
@@ -163,7 +158,7 @@ export const handleScrape = async (
       const targetUrl = normalizedUrl || url!;
       const downloadStart = Date.now();
       const download = await fetchPdf(page, (pdfResponse ?? response)?.url() || targetUrl, {
-        proxyUrl: pageProxyUrl(sessionService, proxy, browserService),
+        proxyUrl: pageProxyUrl(sessionService, proxy),
         timeoutMs: pageLoadTimeLeft(navigationMs),
       });
       times.pdfDownloadTime = Date.now() - downloadStart;
@@ -570,7 +565,7 @@ export const handleScreenshot = async (
       });
       if (navigation.isPdf) {
         const download = await fetchPdf(page, navigation.pdfResponse?.url() || normalizedUrl, {
-          proxyUrl: pageProxyUrl(sessionService, proxy, browserService),
+          proxyUrl: pageProxyUrl(sessionService, proxy),
           timeoutMs: pageLoadTimeLeft(Date.now() - navigationStart),
         });
         pdfDocument = download.buffer;
@@ -664,7 +659,7 @@ export const handlePDF = async (
       });
       if (navigation.isPdf) {
         const download = await fetchPdf(page, navigation.pdfResponse?.url() || normalizedUrl, {
-          proxyUrl: pageProxyUrl(sessionService, proxy, browserService),
+          proxyUrl: pageProxyUrl(sessionService, proxy),
           timeoutMs: pageLoadTimeLeft(Date.now() - navigationStart),
         });
         pdfDocument = download.buffer;

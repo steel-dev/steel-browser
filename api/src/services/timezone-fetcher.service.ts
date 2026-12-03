@@ -55,22 +55,10 @@ export class TimezoneFetcher {
     return fetchPromise;
   }
 
-  /**
-   * Resolves the timezone, reporting failure explicitly. `timezone` is null
-   * when the lookup failed; no fallback is applied here.
-   *
-   * Pass `fresh` for a proxy URL whose upstream can change between lookups, so
-   * a lookup never shares a result with one made through a different upstream.
-   */
-  public async getTimezoneResult(
-    proxyUrl?: string,
-    options?: { fresh?: boolean },
-  ): Promise<TimezoneFetchResult> {
+  public async getTimezone(proxyUrl?: string, fallback?: string): Promise<string> {
     const startTime = Date.now();
     try {
-      const result = options?.fresh
-        ? await this.fetchTimezoneInternal(proxyUrl)
-        : await this.startFetch(proxyUrl);
+      const result = await this.startFetch(proxyUrl);
       if (result.timezone) {
         const duration = Date.now() - startTime;
         this.logger.info(
@@ -82,8 +70,8 @@ export class TimezoneFetcher {
           },
           `[TimezoneFetcher] Successfully fetched timezone`,
         );
+        return result.timezone;
       }
-      return result;
     } catch (error) {
       const duration = Date.now() - startTime;
       this.logger.warn(
@@ -93,21 +81,6 @@ export class TimezoneFetcher {
         },
         `[TimezoneFetcher] Failed to fetch timezone: ${error}`,
       );
-      return {
-        timezone: null,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }
-
-  public async getTimezone(
-    proxyUrl?: string,
-    fallback?: string,
-    options?: { fresh?: boolean },
-  ): Promise<string> {
-    const result = await this.getTimezoneResult(proxyUrl, options);
-    if (result.timezone) {
-      return result.timezone;
     }
 
     const fallbackTimezone = fallback || Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -128,8 +101,6 @@ export class TimezoneFetcher {
           httpAgent: agent,
           httpsAgent: agent,
           timeout: this.FETCH_TIMEOUT,
-          // The axios timeout does not fire while a proxy CONNECT is pending.
-          signal: AbortSignal.timeout(this.FETCH_TIMEOUT),
         });
 
         const timezone = service.parseTimezone(response.data);
