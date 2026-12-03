@@ -91,6 +91,15 @@ import { TimezoneFetcher } from "../timezone-fetcher.service.js";
 
 const LAUNCH_TIMEOUT_MS = 60_000;
 
+// Puppeteer launch defaults real Chrome never runs with: pages could tell an
+// automated browser by popups opening without a click and by history updates
+// that are never rate limited.
+const AUTOMATION_DEFAULT_ARGS = [
+  "--enable-automation",
+  "--disable-popup-blocking",
+  "--disable-ipc-flooding-protection",
+];
+
 export class CDPService extends EventEmitter {
   private logger: FastifyBaseLogger;
   private keepAlive: boolean;
@@ -1158,8 +1167,6 @@ export class CDPService extends EventEmitter {
           "--disable-breakpad",
           "--disable-background-networking",
           "--disable-session-crashed-bubble",
-          "--disable-ipc-flooding-protection",
-          "--disable-popup-blocking",
           "--disable-prompt-on-repost",
           "--disable-domain-reliability",
           "--metrics-recording-only",
@@ -1224,7 +1231,7 @@ export class CDPService extends EventEmitter {
           args: launchArgs,
           executablePath: this.chromeExecPath,
           ignoreDefaultArgs: [
-            "--enable-automation",
+            ...AUTOMATION_DEFAULT_ARGS,
             ...env.FILTER_CHROME_ARGS,
             ...(runtimeExtensions ? ["--disable-extensions"] : []),
           ],

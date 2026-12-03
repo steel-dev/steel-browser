@@ -299,7 +299,13 @@ describe("CDPService lifecycle hook ownership", () => {
     await plain.service.launch();
     expect(launched().args).toContain("--disable-extensions-except=/extensions/recorder");
     expect(launched().args!.join(" ")).not.toContain("SpareRendererForSitePerProcess");
-    expect(launched().ignoreDefaultArgs).toEqual(["--enable-automation"]);
+    expect(launched().ignoreDefaultArgs).toEqual([
+      "--enable-automation",
+      "--disable-popup-blocking",
+      "--disable-ipc-flooding-protection",
+    ]);
+    expect(launched().args).not.toContain("--disable-popup-blocking");
+    expect(launched().args).not.toContain("--disable-ipc-flooding-protection");
     await plain.service.shutdown(ShutdownReason.SESSION_END);
 
     const reusable = lifecycleFixture();
@@ -329,6 +335,8 @@ describe("CDPService lifecycle hook ownership", () => {
       expect(launched().args).not.toContain("--disable-gpu");
       expect(launched().ignoreDefaultArgs).toEqual([
         "--enable-automation",
+        "--disable-popup-blocking",
+        "--disable-ipc-flooding-protection",
         "--disable-gpu",
         "--disable-background-networking",
       ]);
