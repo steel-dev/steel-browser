@@ -230,10 +230,6 @@ export class CDPService extends EventEmitter {
     };
   }
 
-  public getDefaultProxyUrl(): string | undefined {
-    return this.defaultLaunchConfig.options.proxyUrl;
-  }
-
   public setProxyWebSocketHandler(
     handler: ((req: IncomingMessage, socket: Duplex, head: Buffer) => Promise<void>) | null,
   ): void {

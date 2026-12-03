@@ -101,6 +101,7 @@ it("leaves the boot launch unchanged when no default proxy is configured", async
   await boot(fastify);
 
   expect(puppeteer.launch).toHaveBeenCalledTimes(1);
+  expect(Object.hasOwn(fastify.cdpService.getLaunchConfig()!.options, "proxyUrl")).toBe(false);
   expect(launchedArgs().some((arg) => arg.startsWith("--proxy-server="))).toBe(false);
 
   await fastify.close();

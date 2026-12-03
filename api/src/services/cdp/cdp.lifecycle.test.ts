@@ -591,7 +591,9 @@ describe("CDPService default proxy", () => {
 
     expect(runningConfig.options.proxyUrl).toBeUndefined();
     expect(service.getLaunchConfig()?.options.proxyUrl).toBeUndefined();
-    expect(service.getDefaultProxyUrl()).toBe("http://default-proxy:8000");
+
+    await service.endSession();
+    expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
   });
 });
 

@@ -68,7 +68,7 @@ export interface SteelBrowserConfig {
     maxBytes: number;
   };
   apiReference?: boolean;
-  /** Proxy used for launches that don't set their own proxy URL. */
+  /** Proxy URL for the idle browser. */
   defaultProxyUrl?: string;
 }
 
