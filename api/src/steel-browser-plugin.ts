@@ -68,6 +68,8 @@ export interface SteelBrowserConfig {
     maxBytes: number;
   };
   apiReference?: boolean;
+  /** Proxy URL for the idle browser. */
+  defaultProxyUrl?: string;
   // How the commands engine ends a live session. Lets a host that embeds steel-browser route
   // the end through its own shutdown path. Omitted, the session service ends it directly.
   endSession?: (sessionId: string) => Promise<void>;
@@ -85,7 +87,7 @@ const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastif
   await fastify.register(requestLogger);
   await fastify.register(openAPIPlugin);
   await fastify.register(fileStoragePlugin);
-  await fastify.register(browserInstancePlugin);
+  await fastify.register(browserInstancePlugin, { defaultProxyUrl: opts.defaultProxyUrl });
   await fastify.register(seleniumPlugin);
   await fastify.register(browserWebSocket, {
     customHandlers: opts.customWsHandlers,

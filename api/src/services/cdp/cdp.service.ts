@@ -221,6 +221,15 @@ export class CDPService extends EventEmitter {
     this.chromeExecPath = execPath;
   }
 
+  /** Proxy served for launches that don't set their own proxy URL. */
+  public setDefaultProxyUrl(proxyUrl?: string): void {
+    // Replace rather than mutate: the launch config may describe the running browser.
+    this.defaultLaunchConfig = {
+      ...this.defaultLaunchConfig,
+      options: { ...this.defaultLaunchConfig.options, proxyUrl },
+    };
+  }
+
   public setProxyWebSocketHandler(
     handler: ((req: IncomingMessage, socket: Duplex, head: Buffer) => Promise<void>) | null,
   ): void {
@@ -1093,11 +1102,13 @@ export class CDPService extends EventEmitter {
         );
 
         let timezone = this.defaultTimezone;
-        if (config?.timezone) {
+        // The config describing this browser (including the default config used
+        // when none is passed) supplies the timezone, so launched and stored agree.
+        if (this.launchConfig?.timezone) {
           const validatedTimezone = await executeOptional(
             this.logger,
             async () => {
-              const tz = await validateTimezone(this.logger, config.timezone!);
+              const tz = await validateTimezone(this.logger, this.launchConfig!.timezone!);
               this.logger.info(`Resolved and validated timezone: ${tz}`);
               return tz;
             },

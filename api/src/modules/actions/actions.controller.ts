@@ -164,8 +164,9 @@ export const handleScrape = async (
       times.pdfDownloadTime = Date.now() - downloadStart;
       const pdfBuffer = download.buffer;
 
-      const { buildHtmlLikeMetadataFromPdf, convertPdfWithMupdf } =
-        await import("../../utils/scrape/pdfToHtml.js");
+      const { buildHtmlLikeMetadataFromPdf, convertPdfWithMupdf } = await import(
+        "../../utils/scrape/pdfToHtml.js"
+      );
       const convertStart = Date.now();
       let conversion: PdfConversion | undefined;
       try {

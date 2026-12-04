@@ -552,6 +552,51 @@ describe("CDPService lifecycle hook ownership", () => {
   });
 });
 
+describe("CDPService default proxy", () => {
+  const launchedArgs = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!.args!;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(puppeteer.launch).mockImplementation(async () => fakeBrowser());
+    vi.mocked(getExtensionPaths).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  test("launches the idle browser and its post-session relaunch with the default proxy", async () => {
+    const { service } = lifecycleFixture();
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    await service.launch();
+    expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+
+    await service.endSession();
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+  });
+
+  test("replaces the default launch config instead of mutating the running one", async () => {
+    const { service } = lifecycleFixture();
+
+    await service.launch();
+    const runningConfig = service.getLaunchConfig()!;
+    expect(runningConfig.options.proxyUrl).toBeUndefined();
+
+    service.setDefaultProxyUrl("http://default-proxy:8000");
+
+    expect(runningConfig.options.proxyUrl).toBeUndefined();
+    expect(service.getLaunchConfig()?.options.proxyUrl).toBeUndefined();
+
+    await service.endSession();
+    expect(launchedArgs()).toContain("--proxy-server=http://default-proxy:8000");
+  });
+});
+
 describe("CDPService profile lock", () => {
   beforeEach(() => {
     vi.useFakeTimers();
