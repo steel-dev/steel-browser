@@ -4,6 +4,7 @@ import { TargetType } from "puppeteer-core";
 import { describe, expect, it, vi } from "vitest";
 
 import { BrowserEventType } from "../../../types/index.js";
+import { NetworkUsageTracker } from "./network-usage.js";
 import { TargetInstrumentationManager } from "./target-manager.js";
 
 describe("TargetInstrumentationManager", () => {
@@ -77,10 +78,11 @@ describe("TargetInstrumentationManager", () => {
     };
     const appLogger = { error: vi.fn(), warn: vi.fn() } as any;
     const onTargetSession = vi.fn().mockResolvedValue(undefined);
+    const networkUsage = new NetworkUsageTracker();
     const manager = new TargetInstrumentationManager(
       logger,
       appLogger,
-      { captureWorkerNetwork: true },
+      { captureWorkerNetwork: true, networkUsageTracker: networkUsage },
       onTargetSession,
     );
 
@@ -120,6 +122,7 @@ describe("TargetInstrumentationManager", () => {
         }),
       }),
     );
+    expect(networkUsage.snapshot().requestCount).toBe(1);
   });
 
   it("enables network on Puppeteer's paused worker session", async () => {

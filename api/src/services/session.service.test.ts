@@ -6,6 +6,7 @@ vi.mock("./timezone-fetcher.service.js", () => ({
 }));
 
 import { IProxyServer } from "../utils/proxy.js";
+import { createEmptyNetworkUsage } from "./cdp/instrumentation/network-usage.js";
 import { SessionService } from "./session.service.js";
 
 /**
@@ -31,6 +32,7 @@ function createService({ withProxy = false } = {}) {
   const cdpService = {
     getUserAgent: () => "test-agent",
     getDimensions: () => ({ width: 1920, height: 1080 }),
+    getNetworkUsage: vi.fn().mockReturnValue(createEmptyNetworkUsage()),
     endSession: vi.fn().mockResolvedValue(undefined),
   };
   const service = new SessionService({
@@ -80,5 +82,31 @@ describe("SessionService.endSession proxy accounting", () => {
 
     expect(released.proxyRxBytes).toBe(0);
     expect(released.proxyTxBytes).toBe(0);
+  });
+
+  it("returns zero network usage when the session had no traffic", async () => {
+    const { service } = createService();
+
+    const released = await service.endSession();
+
+    expect(released.networkUsage).toEqual(createEmptyNetworkUsage());
+  });
+
+  it("snapshots the live network usage in the release response", async () => {
+    const { service, cdpService } = createService();
+    const usage = {
+      requestCount: 4,
+      responseCount: 3,
+      bytesSent: 512,
+      bytesReceived: 2048,
+      downloadBytes: 1024,
+      failedRequests: 1,
+    };
+    cdpService.getNetworkUsage.mockReturnValue(usage);
+
+    expect(service.getNetworkUsage()).toEqual(usage);
+    const released = await service.endSession();
+
+    expect(released.networkUsage).toEqual(usage);
   });
 });

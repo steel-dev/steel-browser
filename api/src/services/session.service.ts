@@ -6,7 +6,11 @@ import { fileURLToPath } from "url";
 import { v4 as uuidv4 } from "uuid";
 import { env } from "../env.js";
 import { BrowserFingerprintWithHeaders } from "fingerprint-generator";
-import { CredentialsOptions, SessionDetails } from "../modules/sessions/sessions.schema.js";
+import {
+  CredentialsOptions,
+  NetworkUsage,
+  SessionDetails,
+} from "../modules/sessions/sessions.schema.js";
 import {
   BrowserLaunchExtra,
   BrowserLauncherOptions,
@@ -21,6 +25,7 @@ import { FileService } from "./file.service.js";
 import { SeleniumService } from "./selenium.service.js";
 import { TimezoneFetcher } from "./timezone-fetcher.service.js";
 import { deepMerge } from "../utils/context.js";
+import { createEmptyNetworkUsage } from "./cdp/instrumentation/network-usage.js";
 
 type Session = SessionDetails & {
   completion: Promise<void>;
@@ -28,14 +33,24 @@ type Session = SessionDetails & {
   proxyServer: IProxyServer | undefined;
 };
 
-const sessionStats = {
+const createSessionStats = (): Pick<
+  SessionDetails,
+  | "duration"
+  | "eventCount"
+  | "timeout"
+  | "creditsUsed"
+  | "proxyTxBytes"
+  | "proxyRxBytes"
+  | "networkUsage"
+> => ({
   duration: 0,
   eventCount: 0,
   timeout: 0,
   creditsUsed: 0,
   proxyTxBytes: 0,
   proxyRxBytes: 0,
-};
+  networkUsage: createEmptyNetworkUsage(),
+});
 
 const defaultSession = {
   status: "idle" as SessionDetails["status"],
@@ -81,7 +96,7 @@ export class SessionService {
       id: uuidv4(),
       createdAt: new Date().toISOString(),
       ...defaultSession,
-      ...sessionStats,
+      ...createSessionStats(),
       userAgent: this.cdpService.getUserAgent() ?? "",
       dimensions: this.cdpService.getDimensions(),
       completion: Promise.resolve(),
@@ -289,6 +304,7 @@ export class SessionService {
     }
 
     const releasedSession = this.activeSession;
+    releasedSession.networkUsage = this.getNetworkUsage(releasedSession);
     // resetSessionInfo closes the proxy and clears the field, so hold the
     // reference to read from afterwards.
     const proxyServer = releasedSession.proxyServer;
@@ -311,6 +327,18 @@ export class SessionService {
     return releasedSession;
   }
 
+  public getNetworkUsage(
+    session: Pick<SessionDetails, "isSelenium"> = this.activeSession,
+  ): NetworkUsage {
+    if (session.isSelenium) {
+      return createEmptyNetworkUsage();
+    }
+
+    // Older embedders can construct SessionService with a CDPService-shaped
+    // test double that predates network accounting.
+    return this.cdpService.getNetworkUsage?.() ?? createEmptyNetworkUsage();
+  }
+
   private async resetSessionInfo(overrides?: Partial<SessionDetails>): Promise<SessionDetails> {
     this.activeSession.complete();
 
@@ -322,7 +350,7 @@ export class SessionService {
       id: uuidv4(),
       ...defaultSession,
       ...overrides,
-      ...sessionStats,
+      ...createSessionStats(),
       userAgent: this.cdpService.getUserAgent() ?? "",
       createdAt: new Date().toISOString(),
       completion: promise,
