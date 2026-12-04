@@ -303,9 +303,13 @@ describe("CDPService lifecycle hook ownership", () => {
       "--enable-automation",
       "--disable-popup-blocking",
       "--disable-ipc-flooding-protection",
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
     ]);
     expect(launched().args).not.toContain("--disable-popup-blocking");
     expect(launched().args).not.toContain("--disable-ipc-flooding-protection");
+    expect(launched().args).not.toContain("--disable-renderer-backgrounding");
     await plain.service.shutdown(ShutdownReason.SESSION_END);
 
     const reusable = lifecycleFixture();
@@ -337,6 +341,9 @@ describe("CDPService lifecycle hook ownership", () => {
         "--enable-automation",
         "--disable-popup-blocking",
         "--disable-ipc-flooding-protection",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
         "--disable-gpu",
         "--disable-background-networking",
       ]);

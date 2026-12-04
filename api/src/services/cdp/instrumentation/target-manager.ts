@@ -51,12 +51,16 @@ export class TargetInstrumentationManager {
     switch (type) {
       case TargetType.PAGE:
       case TargetType.BACKGROUND_PAGE: {
-        // Create a single CDP session shared by page-events and cdp-events
-        const session = await target.createCDPSession();
-        this.cdpSessions.set(sessionId, session);
-        await this.enableDomainsForTarget(session, type, isExtensionTarget);
-
         const page = await target.page();
+        const puppeteerSession: CDPSession | undefined = (page as any)?._client?.();
+        const session = puppeteerSession ?? (await target.createCDPSession());
+        this.cdpSessions.set(sessionId, session);
+        if (puppeteerSession) {
+          this.puppeteerOwnedSessions.add(sessionId);
+        } else {
+          await this.enableDomainsForTarget(session, type, isExtensionTarget);
+        }
+
         if (page) {
           await attachPageEvents(page, session, this.logger, type, this.instrumentationOptions);
           if (!isExtensionTarget) {
@@ -64,7 +68,7 @@ export class TargetInstrumentationManager {
           }
         }
 
-        attachCDPEvents(session, this.logger);
+        attachCDPEvents(session, this.logger, { traceCommands: !puppeteerSession });
 
         if (isExtensionTarget) {
           await attachExtensionEvents(target, this.logger, INTERNAL_EXTENSIONS, this.appLogger);

@@ -92,12 +92,16 @@ import { TimezoneFetcher } from "../timezone-fetcher.service.js";
 const LAUNCH_TIMEOUT_MS = 60_000;
 
 // Puppeteer launch defaults real Chrome never runs with: pages could tell an
-// automated browser by popups opening without a click and by history updates
-// that are never rate limited.
+// automated browser by popups opening without a click, by history updates
+// that are never rate limited, and by hidden tabs whose timers and frames keep
+// running at full speed. Passing a flag in the launch args keeps it.
 const AUTOMATION_DEFAULT_ARGS = [
   "--enable-automation",
   "--disable-popup-blocking",
   "--disable-ipc-flooding-protection",
+  "--disable-background-timer-throttling",
+  "--disable-renderer-backgrounding",
+  "--disable-backgrounding-occluded-windows",
 ];
 
 export class CDPService extends EventEmitter {
@@ -1148,7 +1152,7 @@ export class CDPService extends EventEmitter {
           "--remote-allow-origins=*",
           "--disable-dev-shm-usage",
           "--disable-gpu",
-          "--disable-features=TranslateUI,BlinkGenPropertyTrees,LinuxNonClientFrame,PermissionPromptSurvey,IsolateOrigins,site-per-process,TouchpadAndWheelScrollLatching,TrackingProtection3pcd,InterestFeedContentSuggestions,PrivacySandboxSettings4,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,CertificateTransparencyComponentUpdater,GlobalMediaControls,AudioServiceOutOfProcess,LazyFrameLoading,AvoidUnnecessaryBeforeUnloadCheckSync,DisableLoadExtensionCommandLineSwitch,DisableDisableExtensionsExceptCommandLineSwitch" +
+          "--disable-features=TranslateUI,BlinkGenPropertyTrees,LinuxNonClientFrame,PermissionPromptSurvey,IsolateOrigins,site-per-process,TouchpadAndWheelScrollLatching,TrackingProtection3pcd,InterestFeedContentSuggestions,PrivacySandboxSettings4,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,CertificateTransparencyComponentUpdater,GlobalMediaControls,AudioServiceOutOfProcess,AvoidUnnecessaryBeforeUnloadCheckSync,DisableLoadExtensionCommandLineSwitch,DisableDisableExtensionsExceptCommandLineSwitch" +
             (options.disableFeatures ?? []).map((feature) => `,${feature}`).join(""),
           "--enable-features=Clipboard",
           "--no-default-browser-check",
@@ -1180,8 +1184,6 @@ export class CDPService extends EventEmitter {
 
         const headfulArgs = [
           "--ozone-platform=x11",
-          "--disable-renderer-backgrounding",
-          "--disable-backgrounding-occluded-windows",
           "--use-gl=swiftshader",
           "--in-process-gpu",
           "--enable-crashpad",
