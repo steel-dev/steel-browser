@@ -1,4 +1,4 @@
-import { Database } from "duckdb-async";
+import { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,16 +17,17 @@ const eventAt = (index: number, data = "") => ({
 });
 
 function interceptInserts(onInsert: (rowCount: number) => void | Promise<void>) {
-  const run = Database.prototype.run;
-  return vi.spyOn(Database.prototype, "run").mockImplementation(async function (
-    this: Database,
+  const run = DuckDBConnection.prototype.run;
+  return vi.spyOn(DuckDBConnection.prototype, "run").mockImplementation(async function (
+    this: DuckDBConnection,
     sql,
-    ...params
+    values,
+    types,
   ) {
     if (sql.includes("INSERT INTO browser_events")) {
-      await onInsert(JSON.parse(params[0]).length);
+      await onInsert(JSON.parse((values as string[])[0]).length);
     }
-    return run.call(this, sql, ...params);
+    return run.call(this, sql, values, types);
   });
 }
 
@@ -197,9 +198,14 @@ describe("DuckDB instrumentation storage", () => {
 
     await store.initialize();
     await store.exportToParquet(out);
-    const reader = await Database.create(":memory:");
+    const reader = await DuckDBInstance.create(":memory:");
+    const connection = await reader.connect();
     try {
-      const rows = await reader.all("SELECT * FROM read_parquet(?) ORDER BY timestamp", out);
+      const result = await connection.runAndReadAll(
+        "SELECT * FROM read_parquet(?) ORDER BY timestamp",
+        [out],
+      );
+      const rows = result.getRowObjectsJS() as Record<string, string>[];
       expect(Object.keys(rows[0])).toEqual([
         "id",
         "timestamp",
@@ -218,7 +224,8 @@ describe("DuckDB instrumentation storage", () => {
         { index: 2 },
       ]);
     } finally {
-      await reader.close();
+      connection.closeSync();
+      reader.closeSync();
     }
   });
 

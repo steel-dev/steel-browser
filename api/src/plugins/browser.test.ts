@@ -1,5 +1,5 @@
 import Fastify from "fastify";
-import { Database } from "duckdb-async";
+import { DuckDBInstance } from "@duckdb/node-api";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SteelBrowserConfig } from "../steel-browser-plugin.js";
 import { BrowserEventType } from "../types/enums.js";
@@ -25,7 +25,7 @@ it.each([
   "forwards storage configuration with defaults of one thread and 128 MB ($memory)",
   async ({ overrides, threads, memory, batch, interval }) => {
     const fastify = Fastify();
-    const create = vi.spyOn(Database, "create");
+    const create = vi.spyOn(DuckDBInstance, "create");
     const timer = vi.spyOn(globalThis, "setInterval");
     const config: SteelBrowserConfig = {
       logging: { enableStorage: true, storagePath: ":memory:", ...overrides },

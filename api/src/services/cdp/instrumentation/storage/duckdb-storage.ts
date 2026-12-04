@@ -1,4 +1,4 @@
-import { Database } from "duckdb-async";
+import { DuckDBConnection, DuckDBInstance, type DuckDBValue } from "@duckdb/node-api";
 import path from "path";
 import fs from "fs/promises";
 import { LogStorage, LogQuery, LogQueryResult } from "./log-storage.interface.js";
@@ -70,8 +70,23 @@ const MAX_RETRY_DELAY_MS = 30_000;
 
 type PendingWrite = { event: BrowserEventUnion; context: Record<string, any> };
 
+async function all<T>(db: DuckDBConnection, sql: string, params?: DuckDBValue[]) {
+  return (await db.runAndReadAll(sql, params)).getRowObjectsJS() as T[];
+}
+
+function closeDuckDB(db: DuckDBConnection | undefined, instance: DuckDBInstance) {
+  db?.closeSync();
+  instance.closeSync();
+}
+
+const STATS_SQL = `
+  SELECT COUNT(*) as total, MIN(timestamp) as oldest, MAX(timestamp) as newest
+  FROM browser_events
+`;
+
 export class DuckDBStorage implements LogStorage {
-  private db: Database | null = null;
+  private instance: DuckDBInstance | null = null;
+  private db: DuckDBConnection | null = null;
   private dbPath: string;
   private maxThreads: number;
   private memoryLimit: string;
@@ -114,11 +129,13 @@ export class DuckDBStorage implements LogStorage {
     return this.runWriteOperation(async () => {
       if (this.db) return;
 
-      const db = await Database.create(this.dbPath, {
+      const instance = await DuckDBInstance.create(this.dbPath, {
         threads: String(this.maxThreads),
         memory_limit: this.memoryLimit,
       });
+      let db: DuckDBConnection | undefined;
       try {
+        db = await instance.connect();
         await db.run(`
           CREATE TABLE IF NOT EXISTS browser_events (
             id VARCHAR PRIMARY KEY,
@@ -135,12 +152,15 @@ export class DuckDBStorage implements LogStorage {
         await db.run("CREATE INDEX IF NOT EXISTS idx_event_type ON browser_events(event_type)");
         await db.run("CREATE INDEX IF NOT EXISTS idx_page_id ON browser_events(page_id)");
       } catch (err) {
-        await db.close().catch((closeError) => {
+        try {
+          closeDuckDB(db, instance);
+        } catch (closeError) {
           console.error("Error closing DuckDB after initialization failure:", closeError);
-        });
+        }
         throw err;
       }
 
+      this.instance = instance;
       this.db = db;
       console.log(`DuckDB initialized: threads=${this.maxThreads}, memory=${this.memoryLimit}`);
       if (this.writeBufferEnabled) {
@@ -170,7 +190,7 @@ export class DuckDBStorage implements LogStorage {
     return operation;
   }
 
-  private async drainWrites(db: Database, through: number): Promise<void> {
+  private async drainWrites(db: DuckDBConnection, through: number): Promise<void> {
     if (this.committedWrites >= through) return;
 
     try {
@@ -220,12 +240,16 @@ export class DuckDBStorage implements LogStorage {
     });
   }
 
-  private requireDatabase(): Database {
+  private requireDatabase(): DuckDBConnection {
     if (!this.db) throw new Error("Database not initialized");
     return this.db;
   }
 
-  private async writeChunk(db: Database, events: PendingWrite[], offset = 0): Promise<number> {
+  private async writeChunk(
+    db: DuckDBConnection,
+    events: PendingWrite[],
+    offset = 0,
+  ): Promise<number> {
     const rows: InsertRow[] = [];
     let payloadBytes = 0;
 
@@ -248,7 +272,7 @@ export class DuckDBStorage implements LogStorage {
       });
     }
 
-    await db.run(INSERT_ROWS_SQL, JSON.stringify(rows));
+    await db.run(INSERT_ROWS_SQL, [JSON.stringify(rows)]);
     return rows.length;
   }
 
@@ -265,7 +289,7 @@ export class DuckDBStorage implements LogStorage {
     }
 
     const conditions: string[] = [];
-    const params: any[] = [];
+    const params: DuckDBValue[] = [];
 
     if (query.startTime) {
       conditions.push("timestamp >= ?");
@@ -297,7 +321,7 @@ export class DuckDBStorage implements LogStorage {
     const offset = query.offset || 0;
 
     const countQuery = `SELECT COUNT(*) as total FROM browser_events ${whereClause}`;
-    const countResult = await this.db.all(countQuery, ...params);
+    const countResult = await all<{ total: bigint }>(this.db, countQuery, params);
     // COUNT(*) may come back as a BigInt from DuckDB bindings – coerce safely for JSON
     const total = Number(countResult[0]?.total ?? 0);
 
@@ -308,9 +332,13 @@ export class DuckDBStorage implements LogStorage {
       ORDER BY timestamp DESC
       LIMIT ? OFFSET ?
     `;
-    const rows = await this.db.all(eventsQuery, ...params, limit, offset);
+    const rows = await all<{ data: string; context: string }>(this.db, eventsQuery, [
+      ...params,
+      limit,
+      offset,
+    ]);
 
-    const events: BrowserEventUnion[] = rows.map((row: any) => {
+    const events: BrowserEventUnion[] = rows.map((row) => {
       const data = JSON.parse(row.data);
       const context = JSON.parse(row.context);
       return { ...data, ...context };
@@ -398,15 +426,11 @@ export class DuckDBStorage implements LogStorage {
       throw new Error("Database not initialized");
     }
 
-    const result = await this.db.all(`
-      SELECT
-        COUNT(*) as total,
-        MIN(timestamp) as oldest,
-        MAX(timestamp) as newest
-      FROM browser_events
-    `);
+    const [row] = await all<{ total: bigint; oldest: Date | null; newest: Date | null }>(
+      this.db,
+      STATS_SQL,
+    );
 
-    const row = result[0];
     let sizeBytes = 0;
 
     // Get file size if using file-based storage
@@ -417,8 +441,8 @@ export class DuckDBStorage implements LogStorage {
 
     return {
       totalEvents: Number(row?.total ?? 0),
-      oldestEvent: row?.oldest ? new Date(row.oldest) : null,
-      newestEvent: row?.newest ? new Date(row.newest) : null,
+      oldestEvent: row?.oldest ?? null,
+      newestEvent: row?.newest ?? null,
       sizeBytes,
     };
   }
@@ -461,9 +485,12 @@ export class DuckDBStorage implements LogStorage {
       while (this.writeBuffer.size) {
         await this.drainWrites(db, this.committedWrites + this.writeBuffer.size);
       }
+      // closeSync checkpoints on the event loop; flush the WAL asynchronously first.
+      await db.run("CHECKPOINT");
       this.db = null;
       try {
-        await db.close();
+        closeDuckDB(db, this.instance!);
+        this.instance = null;
       } catch (err) {
         this.db = db;
         throw err;
