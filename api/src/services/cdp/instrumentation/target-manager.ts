@@ -273,6 +273,7 @@ export class TargetInstrumentationManager {
     return {
       dangerouslyLogRequestDetails: this.instrumentationOptions.dangerouslyLogRequestDetails,
       captureNetwork: this.instrumentationOptions.captureWorkerNetwork === true,
+      networkUsageTracker: this.instrumentationOptions.networkUsageTracker,
     };
   }
 }
