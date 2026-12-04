@@ -6,7 +6,6 @@ import { env } from "../env.js";
 
 export interface TimezoneResolution {
   timezone: string;
-  /** True when the lookup failed and `timezone` is the fallback. */
   fellBack: boolean;
 }
 
@@ -68,10 +67,6 @@ export class TimezoneFetcher {
     return (await this.resolveTimezone(proxyUrl, fallback)).timezone;
   }
 
-  /**
-   * Looks up the timezone of the connection's exit IP, giving up after `timeoutMs` in all, proxy
-   * connect included, and reports whether it had to use the fallback.
-   */
   public async resolveTimezone(
     proxyUrl?: string,
     fallback?: string,
@@ -125,7 +120,6 @@ export class TimezoneFetcher {
           httpAgent: agent,
           httpsAgent: agent,
           timeout: timeoutMs,
-          // `timeout` only covers the wait for a response, not a slow proxy connect.
           signal: AbortSignal.timeout(timeoutMs),
         });
 

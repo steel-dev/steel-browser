@@ -44,7 +44,6 @@ export interface BrowserLauncherOptions {
   optimizeBandwidth?: boolean | OptimizeBandwidthOptions;
   customHeaders?: Record<string, string>;
   timezone?: Promise<string>;
-  /** Resolves true when the timezone lookup failed and `timezone` is the default. */
   timezoneFellBack?: Promise<boolean>;
   dimensions?: {
     width: number;

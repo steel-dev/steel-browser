@@ -12,7 +12,6 @@ import { TimezoneFetcher } from "./timezone-fetcher.service.js";
 
 const logger = { info: vi.fn(), warn: vi.fn() } as any;
 
-// A request that only ends when its abort signal fires, like a proxy that never finishes connecting.
 const hangUntilAborted = (_url: string, config: { signal: AbortSignal }) =>
   new Promise((_, reject) => {
     config.signal.addEventListener("abort", () => reject(new Error("canceled")));

@@ -107,7 +107,6 @@ export class SessionService {
     optimizeBandwidth?: boolean | OptimizeBandwidthOptions;
     extensions?: string[];
     timezone?: string;
-    /** How long the timezone lookup may take before the session uses the default timezone. */
     timezoneLookupTimeoutMs?: number;
     dimensions?: { width: number; height: number };
     extra?: BrowserLaunchExtra;
