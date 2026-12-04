@@ -10,8 +10,9 @@ vi.mock("puppeteer-core", () => ({
   },
 }));
 
-describe("handleCastSession cleanup", () => {
+describe("handleCastSession", () => {
   let mockDisconnect: ReturnType<typeof vi.fn>;
+  let mockCdpSend: ReturnType<typeof vi.fn>;
   let mockBrowser: any;
   let mockPage: any;
   let mockSocket: any;
@@ -25,12 +26,13 @@ describe("handleCastSession cleanup", () => {
     upgradePromise = null;
 
     mockDisconnect = vi.fn().mockResolvedValue(undefined);
+    mockCdpSend = vi.fn().mockResolvedValue(undefined);
 
     mockPage = {
       target: () => ({
         _targetId: "existing-page-id-999",
         createCDPSession: vi.fn().mockResolvedValue({
-          send: vi.fn().mockResolvedValue(undefined),
+          send: mockCdpSend,
           detach: vi.fn().mockResolvedValue(undefined),
           on: vi.fn(),
         }),
@@ -70,6 +72,33 @@ describe("handleCastSession cleanup", () => {
         dimensions: { width: 1920, height: 1080 },
       }),
     };
+  });
+
+  it("inserts plain text as one command into the connected tab", async () => {
+    const pageId = "existing-page-id-999";
+    const mockRequest = { url: "/v1/sessions/session-abc/cast?pageId=" + pageId };
+    await handleCastSession(
+      mockRequest as any,
+      mockSocket as any,
+      Buffer.alloc(0),
+      mockWss as any,
+      mockSessionService as any,
+      { pageId },
+    );
+    await upgradePromise;
+    mockCdpSend.mockClear();
+
+    const text = "line one\nline two: café 🚀";
+    mockWs.emit("message", Buffer.from(JSON.stringify({ type: "insertText", pageId, text })));
+    for (const invalidText of ["", null, { value: text }]) {
+      mockWs.emit(
+        "message",
+        Buffer.from(JSON.stringify({ type: "insertText", pageId, text: invalidText })),
+      );
+    }
+
+    expect(mockCdpSend.mock.calls).toEqual([["Input.insertText", { text }]]);
+    mockWs.emit("close");
   });
 
   it("disconnects the browser when the requested pageId is not found", async () => {

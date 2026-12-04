@@ -8,6 +8,7 @@ import { SessionService } from "../../services/session.service.js";
 import {
   CloseTabEvent,
   GetSelectedTextEvent,
+  InsertTextEvent,
   KeyEvent,
   MouseEvent,
   NavigationEvent,
@@ -293,6 +294,7 @@ export async function handleCastSession(
             const data:
               | MouseEvent
               | KeyEvent
+              | InsertTextEvent
               | NavigationEvent
               | CloseTabEvent
               | GetSelectedTextEvent = JSON.parse(message.toString());
@@ -334,6 +336,12 @@ export async function handleCastSession(
                   isKeypad: false,
                   isSystemKey: false,
                 });
+                break;
+              }
+              case "insertText": {
+                if (typeof data.text === "string" && data.text.length > 0) {
+                  await targetClient.send("Input.insertText", { text: data.text });
+                }
                 break;
               }
               case "navigation": {
