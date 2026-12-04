@@ -44,6 +44,7 @@ export interface BrowserLauncherOptions {
   optimizeBandwidth?: boolean | OptimizeBandwidthOptions;
   customHeaders?: Record<string, string>;
   timezone?: Promise<string>;
+  timezoneFellBack?: Promise<boolean>;
   dimensions?: {
     width: number;
     height: number;
