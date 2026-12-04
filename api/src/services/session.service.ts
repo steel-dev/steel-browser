@@ -107,6 +107,8 @@ export class SessionService {
     optimizeBandwidth?: boolean | OptimizeBandwidthOptions;
     extensions?: string[];
     timezone?: string;
+    /** How long the timezone lookup may take before the session uses the default timezone. */
+    timezoneLookupTimeoutMs?: number;
     dimensions?: { width: number; height: number };
     extra?: BrowserLaunchExtra;
     credentials: CredentialsOptions;
@@ -144,15 +146,13 @@ export class SessionService {
     } = options;
 
     // start fetching timezone as early as possible
-    let timezonePromise: Promise<string>;
-    if (options.timezone) {
-      timezonePromise = Promise.resolve(options.timezone);
-    } else {
-      timezonePromise = this.timezoneFetcher.getTimezone(
-        proxyUrl,
-        env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone,
-      );
-    }
+    const timezoneLookup = options.timezone
+      ? Promise.resolve({ timezone: options.timezone, fellBack: false })
+      : this.timezoneFetcher.resolveTimezone(
+          proxyUrl,
+          env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone,
+          options.timezoneLookupTimeoutMs,
+        );
 
     // If dimensions not provided, get from CDP service
     const MIN_MOBILE_WIDTH = 508;
@@ -226,7 +226,8 @@ export class SessionService {
       optimizeBandwidth: normalizedOptimize,
       extensions: extensions || [],
       logSinkUrl,
-      timezone: timezonePromise,
+      timezone: timezoneLookup.then(({ timezone }) => timezone),
+      timezoneFellBack: timezoneLookup.then(({ fellBack }) => fellBack),
       dimensions: finalDimensions,
       userDataDir,
       userPreferences: mergedUserPreferences,
