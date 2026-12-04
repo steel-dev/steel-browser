@@ -70,11 +70,28 @@ const MAX_RETRY_DELAY_MS = 30_000;
 
 type PendingWrite = { event: BrowserEventUnion; context: Record<string, any> };
 
-async function all<T>(db: DuckDBConnection, sql: string, params?: DuckDBValue[]) {
-  return (await db.runAndReadAll(sql, params)).getRowObjectsJS() as T[];
+// A DuckDB connection runs one statement at a time and fails overlapping calls, so queue them.
+function serialConnection(conn: DuckDBConnection) {
+  let tail: Promise<unknown> = Promise.resolve();
+  const enqueue = <T>(task: () => Promise<T>) => {
+    const next = tail.then(task, task);
+    tail = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  };
+  return {
+    run: (sql: string, params?: DuckDBValue[]) => enqueue(() => conn.run(sql, params)),
+    all: <T>(sql: string, params?: DuckDBValue[]) =>
+      enqueue(async () => (await conn.runAndReadAll(sql, params)).getRowObjectsJS() as T[]),
+    closeSync: () => conn.closeSync(),
+  };
 }
 
-function closeDuckDB(db: DuckDBConnection | undefined, instance: DuckDBInstance) {
+type SerialConnection = ReturnType<typeof serialConnection>;
+
+function closeDuckDB(db: SerialConnection | undefined, instance: DuckDBInstance) {
   db?.closeSync();
   instance.closeSync();
 }
@@ -86,7 +103,7 @@ const STATS_SQL = `
 
 export class DuckDBStorage implements LogStorage {
   private instance: DuckDBInstance | null = null;
-  private db: DuckDBConnection | null = null;
+  private db: SerialConnection | null = null;
   private dbPath: string;
   private maxThreads: number;
   private memoryLimit: string;
@@ -133,9 +150,9 @@ export class DuckDBStorage implements LogStorage {
         threads: String(this.maxThreads),
         memory_limit: this.memoryLimit,
       });
-      let db: DuckDBConnection | undefined;
+      let db: SerialConnection | undefined;
       try {
-        db = await instance.connect();
+        db = serialConnection(await instance.connect());
         await db.run(`
           CREATE TABLE IF NOT EXISTS browser_events (
             id VARCHAR PRIMARY KEY,
@@ -190,7 +207,7 @@ export class DuckDBStorage implements LogStorage {
     return operation;
   }
 
-  private async drainWrites(db: DuckDBConnection, through: number): Promise<void> {
+  private async drainWrites(db: SerialConnection, through: number): Promise<void> {
     if (this.committedWrites >= through) return;
 
     try {
@@ -240,13 +257,13 @@ export class DuckDBStorage implements LogStorage {
     });
   }
 
-  private requireDatabase(): DuckDBConnection {
+  private requireDatabase(): SerialConnection {
     if (!this.db) throw new Error("Database not initialized");
     return this.db;
   }
 
   private async writeChunk(
-    db: DuckDBConnection,
+    db: SerialConnection,
     events: PendingWrite[],
     offset = 0,
   ): Promise<number> {
@@ -321,7 +338,7 @@ export class DuckDBStorage implements LogStorage {
     const offset = query.offset || 0;
 
     const countQuery = `SELECT COUNT(*) as total FROM browser_events ${whereClause}`;
-    const countResult = await all<{ total: bigint }>(this.db, countQuery, params);
+    const countResult = await this.db.all<{ total: bigint }>(countQuery, params);
     // COUNT(*) may come back as a BigInt from DuckDB bindings – coerce safely for JSON
     const total = Number(countResult[0]?.total ?? 0);
 
@@ -332,7 +349,7 @@ export class DuckDBStorage implements LogStorage {
       ORDER BY timestamp DESC
       LIMIT ? OFFSET ?
     `;
-    const rows = await all<{ data: string; context: string }>(this.db, eventsQuery, [
+    const rows = await this.db.all<{ data: string; context: string }>(eventsQuery, [
       ...params,
       limit,
       offset,
@@ -426,8 +443,7 @@ export class DuckDBStorage implements LogStorage {
       throw new Error("Database not initialized");
     }
 
-    const [row] = await all<{ total: bigint; oldest: Date | null; newest: Date | null }>(
-      this.db,
+    const [row] = await this.db.all<{ total: bigint; oldest: Date | null; newest: Date | null }>(
       STATS_SQL,
     );
 

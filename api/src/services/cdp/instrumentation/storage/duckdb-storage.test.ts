@@ -229,6 +229,17 @@ describe("DuckDB instrumentation storage", () => {
     }
   });
 
+  it("serves overlapping reads and writes on its one connection", async () => {
+    const store = await openStorage({ enableWriteBuffer: false });
+    const ops = Array.from({ length: 300 }, (_, i) => [
+      store.writeBatch([eventAt(i)]),
+      store.query({ limit: 10 }),
+      store.getStats(),
+    ]).flat();
+    await expect(Promise.all(ops)).resolves.toHaveLength(900);
+    expect((await store.getStats()).totalEvents).toBe(300);
+  });
+
   it("persists direct writes when buffering is disabled", async () => {
     const store = await openStorage({ enableWriteBuffer: false });
     const first = eventAt(0);
