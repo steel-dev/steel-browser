@@ -389,7 +389,12 @@ export async function handleCastSession(
         const format: CastFormat = queryParams.get("format") === "binary" ? "binary" : "json";
         unsubscribeScreencast = await subscribeToScreencast(
           targetPageId,
-          { width, height, isMobile },
+          {
+            width,
+            height,
+            isMobile,
+            keepsPageMetrics: isMobile && sessionService.browserAppliesFingerprint(),
+          },
           ws,
           format,
           targetPage,
