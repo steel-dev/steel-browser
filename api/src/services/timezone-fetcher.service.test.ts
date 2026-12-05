@@ -54,7 +54,7 @@ describe("TimezoneFetcher", () => {
 
     expect(result).toEqual({ timezone: "UTC", fellBack: true });
     expect(Date.now() - started).toBeLessThan(1_000);
-    expect(get.mock.calls[0][1]).toMatchObject({ timeout: 50 });
+    expect(get.mock.calls[0][1]).toMatchObject({ timeout: 25 });
   });
 
   it("still returns a plain timezone from getTimezone", async () => {
@@ -73,6 +73,20 @@ describe("TimezoneFetcher", () => {
       return { data: url.includes("ipinfo") ? { timezone: "America/Chicago" } : {} };
     });
     expect(await new TimezoneFetcher(logger).getTimezone(proxy, "UTC")).toBe("America/Chicago");
+  });
+
+  it("leaves a second proxied attempt time after the first one hangs", async () => {
+    let round = 0;
+    get.mockImplementation(async (url: string, config: { signal: AbortSignal }) => {
+      if (url.includes("ipinfo")) round++;
+      if (round < 2) return hangUntilAborted(url, config);
+      return { data: url.includes("ipinfo") ? { timezone: "America/Chicago" } : {} };
+    });
+
+    const result = await new TimezoneFetcher(logger).resolveTimezone(proxy, "UTC", 200);
+
+    expect(result).toEqual({ timezone: "America/Chicago", fellBack: false });
+    expect(get.mock.calls[0][1]).toMatchObject({ timeout: 100 });
   });
 
   it("takes the zone from the second service when the first fails", async () => {
