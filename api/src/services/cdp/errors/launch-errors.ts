@@ -310,7 +310,12 @@ export function categorizeError(error: unknown, context?: string): BaseLaunchErr
   if (error instanceof BaseLaunchError) {
     return error;
   }
+  const categorized = categorizeByMessage(error, context);
+  categorized.cause ??= error;
+  return categorized;
+}
 
+function categorizeByMessage(error: unknown, context?: string): BaseLaunchError {
   const errorMessage = error instanceof Error ? error.message : String(error);
   const errorStack = error instanceof Error ? error.stack : undefined;
 

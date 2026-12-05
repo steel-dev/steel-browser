@@ -1833,6 +1833,7 @@ export class CDPService extends EventEmitter {
     }
 
     const isMobile = this.isMobileUserAgent(this.getUserAgent());
+    if (isMobile && !this.isFingerprintInjectionEnabled()) return;
     const { metrics, touch } = this.buildDeviceMetrics(screen, isMobile);
     const persist =
       this.launchConfig?.runtimeSettingsApplied ||
