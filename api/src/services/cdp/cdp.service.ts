@@ -96,7 +96,7 @@ const LAUNCH_TIMEOUT_MS = 60_000;
 // automated browser by popups opening without a click, by history updates
 // that are never rate limited, and by hidden tabs whose timers and frames keep
 // running at full speed. Passing a flag in the launch args keeps it.
-const AUTOMATION_DEFAULT_ARGS = [
+export const AUTOMATION_DEFAULT_ARGS = [
   "--enable-automation",
   "--disable-popup-blocking",
   "--disable-ipc-flooding-protection",
@@ -1841,9 +1841,7 @@ export class CDPService extends EventEmitter {
     const isMobile = this.isMobileUserAgent(this.getUserAgent());
     if (isMobile && !this.isFingerprintInjectionEnabled()) return;
     const { metrics, touch } = this.buildDeviceMetrics(screen, isMobile);
-    const persist =
-      this.launchConfig?.runtimeSettingsApplied ||
-      (isMobile && this.isFingerprintInjectionEnabled());
+    const persist = this.launchConfig?.runtimeSettingsApplied || isMobile;
     await this.withEmulationSession(page, persist, async (session) => {
       await session.send("Page.setDeviceMetricsOverride", metrics);
       if (touch) {
@@ -1950,7 +1948,7 @@ export class CDPService extends EventEmitter {
     };
   }
 
-  private isFingerprintInjectionEnabled(): boolean {
+  public isFingerprintInjectionEnabled(): boolean {
     return !env.SKIP_FINGERPRINT_INJECTION && !this.launchConfig?.skipFingerprintInjection;
   }
 

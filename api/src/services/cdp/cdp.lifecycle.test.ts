@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { BrowserLauncherOptions, SessionReusePolicy } from "../../types/browser.js";
 import { env } from "../../env.js";
 import { getExtensionPaths } from "../../utils/extensions.js";
-import { CDPService } from "./cdp.service.js";
+import { AUTOMATION_DEFAULT_ARGS, CDPService } from "./cdp.service.js";
 import { LaunchTimeoutError, ResourceError } from "./errors/launch-errors.js";
 import { BasePlugin, ShutdownReason } from "./plugins/core/base-plugin.js";
 import { ProfileInUseError, releaseStaleProfileLock } from "./utils/profile-lock.js";
@@ -338,12 +338,7 @@ describe("CDPService lifecycle hook ownership", () => {
       await service.launch();
       expect(launched().args).not.toContain("--disable-gpu");
       expect(launched().ignoreDefaultArgs).toEqual([
-        "--enable-automation",
-        "--disable-popup-blocking",
-        "--disable-ipc-flooding-protection",
-        "--disable-background-timer-throttling",
-        "--disable-renderer-backgrounding",
-        "--disable-backgrounding-occluded-windows",
+        ...AUTOMATION_DEFAULT_ARGS,
         "--disable-gpu",
         "--disable-background-networking",
       ]);

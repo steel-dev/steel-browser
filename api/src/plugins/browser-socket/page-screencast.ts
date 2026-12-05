@@ -14,6 +14,7 @@ export interface ScreencastViewport {
   width: number;
   height: number;
   isMobile: boolean;
+  keepsPageMetrics?: boolean;
 }
 
 interface Frame {
@@ -110,18 +111,18 @@ class PageScreencast {
     this.client = client;
     this.nextAckAt = 0;
 
-    const { width, height, isMobile } = this.viewport;
-    await client.send("Page.setDeviceMetricsOverride", {
-      screenHeight: height,
-      screenWidth: width,
-      width,
-      height,
-      mobile: isMobile,
-      screenOrientation: isMobile
-        ? { angle: 0, type: "portraitPrimary" }
-        : { angle: 0, type: "landscapePrimary" },
-      deviceScaleFactor: isMobile ? 3 : 1,
-    });
+    const { width, height, isMobile, keepsPageMetrics } = this.viewport;
+    if (!keepsPageMetrics) {
+      await client.send("Page.setDeviceMetricsOverride", {
+        screenHeight: height,
+        screenWidth: width,
+        width,
+        height,
+        mobile: isMobile,
+        screenOrientation: { angle: 0, type: isMobile ? "portraitPrimary" : "landscapePrimary" },
+        deviceScaleFactor: isMobile ? 3 : 1,
+      });
+    }
 
     client.on("Page.screencastFrame", ({ data, sessionId }) =>
       this.onFrame(client, data, sessionId),
