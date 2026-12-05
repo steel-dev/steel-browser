@@ -194,7 +194,7 @@ describe("CDPService mobile device emulation", () => {
     ]);
   });
 
-  test("leaves sessions that skip fingerprint injection on short-lived emulation", async () => {
+  test("leaves a phone's screen to the browser when it applies the fingerprint itself", async () => {
     const service = serviceWith(mobileFingerprint);
     Object.assign((service as any).launchConfig, { skipFingerprintInjection: true });
     const send = vi.fn().mockResolvedValue({});
@@ -202,9 +202,10 @@ describe("CDPService mobile device emulation", () => {
     (service as any).queueMobileEmulation({ _session: () => ({ send }) });
     expect(send).not.toHaveBeenCalled();
 
-    const { page, detach } = fakePage();
-    await (service as any).applyDeviceMetricsOverride(page);
-    expect(detach).toHaveBeenCalledOnce();
+    const page = fakePage();
+    await (service as any).applyDeviceMetricsOverride(page.page);
+    expect(page.page.createCDPSession).not.toHaveBeenCalled();
+    expect(page.send).not.toHaveBeenCalled();
   });
 });
 
