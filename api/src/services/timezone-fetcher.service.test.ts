@@ -89,20 +89,12 @@ describe("TimezoneFetcher", () => {
     expect(get.mock.calls[0][1]).toMatchObject({ timeout: 100 });
   });
 
-  it("takes the zone from the second service when the first fails", async () => {
-    get.mockImplementation(async (url: string) => {
-      if (!url.includes("ipwho.is")) throw new Error("timeout of 5000ms exceeded");
-      return { data: { success: true, timezone: { id: "America/Denver" } } };
-    });
-    expect(await new TimezoneFetcher(logger).getTimezone(proxy, "UTC")).toBe("America/Denver");
-  });
-
   it("falls back after one round on a direct connection", async () => {
     get.mockImplementation(async () => {
       throw new Error("timeout of 2000ms exceeded");
     });
     expect(await new TimezoneFetcher(logger).getTimezone(undefined, "UTC")).toBe("UTC");
-    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledTimes(1);
   });
 
   it("falls back after every proxied attempt failed", async () => {
@@ -110,6 +102,6 @@ describe("TimezoneFetcher", () => {
       throw new Error("timeout of 5000ms exceeded");
     });
     expect(await new TimezoneFetcher(logger).getTimezone(proxy, "UTC")).toBe("UTC");
-    expect(get).toHaveBeenCalledTimes(4);
+    expect(get).toHaveBeenCalledTimes(2);
   });
 });

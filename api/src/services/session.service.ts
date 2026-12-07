@@ -333,8 +333,8 @@ export class SessionService {
     return this.activeSession;
   }
 
-  public browserAppliesFingerprint(): boolean {
-    return !this.cdpService.isFingerprintInjectionEnabled();
+  public browserEmulatesDevice(): boolean {
+    return this.cdpService.browserEmulatesDevice();
   }
 
   public setProxyFactory(factory: ProxyFactory) {

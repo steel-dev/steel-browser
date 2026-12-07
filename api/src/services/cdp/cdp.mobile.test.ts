@@ -194,9 +194,12 @@ describe("CDPService mobile device emulation", () => {
     ]);
   });
 
-  test("leaves a phone's screen to the browser when it applies the fingerprint itself", async () => {
+  test("leaves a phone's screen to the browser when it emulates the device itself", async () => {
     const service = serviceWith(mobileFingerprint);
-    Object.assign((service as any).launchConfig, { skipFingerprintInjection: true });
+    Object.assign((service as any).launchConfig, {
+      skipFingerprintInjection: true,
+      browserEmulatesDevice: true,
+    });
     const send = vi.fn().mockResolvedValue({});
 
     (service as any).queueMobileEmulation({ _session: () => ({ send }) });
@@ -206,6 +209,25 @@ describe("CDPService mobile device emulation", () => {
     await (service as any).applyDeviceMetricsOverride(page.page);
     expect(page.page.createCDPSession).not.toHaveBeenCalled();
     expect(page.send).not.toHaveBeenCalled();
+  });
+
+  test("emulates a phone when injection is off but the browser does not emulate it", async () => {
+    const service = serviceWith(mobileFingerprint);
+    Object.assign((service as any).launchConfig, { skipFingerprintInjection: true });
+    const send = vi.fn().mockResolvedValue({});
+
+    (service as any).queueMobileEmulation({ _session: () => ({ send }) });
+    expect(send).toHaveBeenCalledWith(
+      "Page.setDeviceMetricsOverride",
+      expect.objectContaining({ mobile: true }),
+    );
+
+    const page = fakePage();
+    await (service as any).applyDeviceMetricsOverride(page.page);
+    expect(page.send).toHaveBeenCalledWith("Emulation.setTouchEmulationEnabled", {
+      enabled: true,
+      maxTouchPoints: 10,
+    });
   });
 });
 

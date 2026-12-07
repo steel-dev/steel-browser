@@ -1839,7 +1839,7 @@ export class CDPService extends EventEmitter {
     }
 
     const isMobile = this.isMobileUserAgent(this.getUserAgent());
-    if (isMobile && !this.isFingerprintInjectionEnabled()) return;
+    if (isMobile && this.browserEmulatesDevice()) return;
     const { metrics, touch } = this.buildDeviceMetrics(screen, isMobile);
     const persist = this.launchConfig?.runtimeSettingsApplied || isMobile;
     await this.withEmulationSession(page, persist, async (session) => {
@@ -1856,7 +1856,7 @@ export class CDPService extends EventEmitter {
     if (!fingerprintData || !session) return;
     const { screen, navigator } = fingerprintData.fingerprint;
     if (!screen || !this.isMobileUserAgent(navigator.userAgent)) return;
-    if (!this.isFingerprintInjectionEnabled()) return;
+    if (this.browserEmulatesDevice()) return;
 
     const { metrics, touch } = this.buildDeviceMetrics(screen, true);
     const sent = [
@@ -1946,6 +1946,10 @@ export class CDPService extends EventEmitter {
       },
       touch: isMobile ? { enabled: true, maxTouchPoints } : null,
     };
+  }
+
+  public browserEmulatesDevice(): boolean {
+    return this.launchConfig?.browserEmulatesDevice === true;
   }
 
   public isFingerprintInjectionEnabled(): boolean {

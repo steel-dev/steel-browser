@@ -41,13 +41,6 @@ export class TimezoneFetcher {
         parseTimezone: (data) => data?.timezone || null,
       },
     ];
-    if (!env.TIMEZONE_SERVICE_URL) {
-      this.services.push({
-        name: "ipwho.is",
-        url: "https://ipwho.is/",
-        parseTimezone: (data) => (data?.success === false ? null : data?.timezone?.id || null),
-      });
-    }
   }
 
   private startFetch(

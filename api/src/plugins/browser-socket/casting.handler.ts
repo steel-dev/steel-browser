@@ -393,7 +393,7 @@ export async function handleCastSession(
             width,
             height,
             isMobile,
-            keepsPageMetrics: isMobile && sessionService.browserAppliesFingerprint(),
+            keepsPageMetrics: isMobile && sessionService.browserEmulatesDevice(),
           },
           ws,
           format,
