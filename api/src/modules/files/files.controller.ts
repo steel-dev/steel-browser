@@ -10,7 +10,7 @@ import path from "path";
 import { Readable } from "stream";
 import { pipeline } from "node:stream/promises";
 import { v4 as uuidv4 } from "uuid";
-import { FileService, getArchiveErrorCode } from "../../services/file.service.js";
+import { FileService } from "../../services/file.service.js";
 import { attachmentContentDisposition } from "../../utils/content-disposition.js";
 import { getErrors } from "../../utils/errors.js";
 
@@ -289,41 +289,25 @@ export class FilesController {
   }
 
   async handleDownloadArchive(
-    server: FastifyInstance,
     request: FastifyRequest<{ Params: { sessionId: string } }>,
     reply: FastifyReply,
   ) {
-    const prebuiltArchivePath = await this.fileService.getPrebuiltArchivePath().catch((error) => {
-      // The service logs the failure code. Fastify must not log or return the underlying disk path.
-      throw Object.assign(new Error("Failed to build file archive"), {
-        code: getArchiveErrorCode(error),
-      });
-    });
-
-    try {
-      const stats = await fs.promises.stat(prebuiltArchivePath);
-      if (!stats.isFile()) {
-        throw new Error("Published archive must be a regular file");
-      }
-
-      const stream = fs.createReadStream(prebuiltArchivePath);
-      reply.header("Content-Type", "application/zip");
-      reply.header("Content-Disposition", `attachment; filename="files.zip"`);
-      reply.header("Content-Length", stats.size);
-      reply.header("Last-Modified", stats.mtime.toUTCString());
-      return reply.send(stream);
-    } catch (error) {
-      server.log.error({ code: getArchiveErrorCode(error) }, "Failed to serve file archive");
-      if (!reply.sent) {
-        try {
-          reply.code(500).send({ message: "Failed to process archive request" });
-        } catch (sendError: unknown) {
-          server.log.error(
-            { err: sendError },
-            "Error sending 500 response after archive handling error",
-          );
-        }
-      }
+    if (request.method === "HEAD") {
+      return reply
+        .type("application/zip")
+        .header("Content-Disposition", 'attachment; filename="files.zip"')
+        .send();
     }
+
+    const stream = this.fileService.streamArchive((code) => {
+      request.log.error({ code }, "File archive stream failed");
+    });
+    if (!stream) {
+      return reply.code(503).send({ message: "File archive is busy" });
+    }
+
+    reply.type("application/zip");
+    reply.header("Content-Disposition", 'attachment; filename="files.zip"');
+    return reply.send(stream);
   }
 }

@@ -1,20 +1,19 @@
 import archiver from "archiver";
-import chokidar, { FSWatcher } from "chokidar";
-import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { finished, pipeline } from "node:stream/promises";
-import type { DebouncedFunc } from "lodash-es";
-import debounce from "lodash-es/debounce.js";
 import { tmpdir } from "os";
 import path, { resolve } from "path";
-import { Readable } from "stream";
+import { PassThrough, Readable } from "node:stream";
 import { env } from "../env.js";
 
-export function getArchiveErrorCode(error: unknown): string | undefined {
+function getArchiveErrorCode(error: unknown): string | undefined {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return typeof code === "string" && /^[A-Z][A-Z0-9_]{0,39}$/.test(code) ? code : undefined;
 }
+
+const ARCHIVE_TIMEOUT_MS = 5 * 60_000;
+const ARCHIVE_ENTRY_LIMIT = 50_000;
 
 interface File {
   size: number;
@@ -23,38 +22,20 @@ interface File {
 
 export interface FileServiceOptions {
   baseFilesPath?: string;
-  prebuiltArchiveDir?: string;
-  watchFiles?: boolean;
 }
 
 export class FileService {
   private baseFilesPath: string;
-  private fileWatcher: FSWatcher | null = null;
   private static instance: FileService | null = null;
-  private prebuiltArchiveDir: string;
-  private prebuiltArchivePath: string;
-  private currentArchivePromise: Promise<void> | null = null;
-  private archiveDirty = true;
-  private archiveDebounceTime = 500;
-  private debouncedCreateArchive: DebouncedFunc<() => void>;
+  private activeArchive: { output: PassThrough; done: Promise<void> } | undefined;
+  private filesCleanup: Promise<void> | undefined;
 
   public constructor(options: FileServiceOptions = {}) {
     this.baseFilesPath =
       options.baseFilesPath ??
       (env.NODE_ENV === "development" ? path.join(tmpdir(), "files") : "/files");
-    this.prebuiltArchiveDir = options.prebuiltArchiveDir ?? "/tmp/.steel";
-    this.prebuiltArchivePath = path.join(this.prebuiltArchiveDir, "files.zip");
 
     fs.mkdirSync(this.baseFilesPath, { recursive: true });
-
-    this.debouncedCreateArchive = debounce(() => {
-      // Background work observes the rejection. Foreground callers still await the shared promise.
-      void this.startArchive().catch(() => {});
-    }, this.archiveDebounceTime);
-
-    if (options.watchFiles !== false) {
-      this.initFileWatcher();
-    }
   }
 
   public static getInstance() {
@@ -62,37 +43,6 @@ export class FileService {
       FileService.instance = new FileService();
     }
     return FileService.instance;
-  }
-
-  private scheduleArchiveCreation() {
-    this.archiveDirty = true;
-    this.debouncedCreateArchive();
-  }
-
-  private initFileWatcher() {
-    this.fileWatcher = chokidar.watch(this.baseFilesPath, {
-      ignored: /(^|[\/\\])\../,
-      persistent: true,
-      ignoreInitial: false,
-      awaitWriteFinish: {
-        stabilityThreshold: 500,
-        pollInterval: 100,
-      },
-      depth: undefined,
-    });
-
-    this.fileWatcher
-      .on("add", () => this.scheduleArchiveCreation())
-      .on("unlink", () => this.scheduleArchiveCreation())
-      .on("addDir", () => this.scheduleArchiveCreation())
-      .on("unlinkDir", () => this.scheduleArchiveCreation())
-      .on("error", (error) => {
-        console.error("[FileService] File watcher failed", { code: getArchiveErrorCode(error) });
-      })
-      .on("ready", () => {
-        console.log("[FileService] Initial scan complete. Ready for changes.");
-        this.scheduleArchiveCreation();
-      });
   }
 
   private getSafeFilePath(relativePath: string) {
@@ -138,7 +88,6 @@ export class FileService {
         lastModified: stats.mtime,
       };
       console.log(`File saved: ${safeFilePath}, Size: ${file.size}`);
-      this.scheduleArchiveCreation();
       return { ...file, path: safeFilePath };
     } catch (error) {
       console.error(`[FileService] Error saving file ${safeFilePath}:`, error);
@@ -279,7 +228,6 @@ export class FileService {
       }
       await fs.promises.unlink(safeFilePath);
       console.log(`[FileService] File deleted: ${safeFilePath}`);
-      this.scheduleArchiveCreation();
     } catch (unlinkError) {
       console.error(`Error unlinking file ${safeFilePath}:`, unlinkError);
       throw unlinkError;
@@ -288,33 +236,18 @@ export class FileService {
     return;
   }
 
-  public async cleanupFiles(): Promise<void> {
-    console.log(`[FileService cleanupFiles] Starting cleanup for directory: ${this.baseFilesPath}`);
+  public cleanupFiles(): Promise<void> {
+    this.filesCleanup ??= this.clearFiles().finally(() => {
+      this.filesCleanup = undefined;
+    });
+    return this.filesCleanup;
+  }
 
-    this.debouncedCreateArchive.cancel();
-    await this.waitForArchiveToFinish();
-
-    try {
-      const archivePath = path.join(this.prebuiltArchiveDir, "files.zip");
-      if (fs.existsSync(archivePath)) {
-        await fs.promises.unlink(archivePath);
-        console.log(`[FileService cleanupFiles] Deleted archive file: ${archivePath}`);
-      }
-
-      const archiveDir = await fs.promises.readdir(this.prebuiltArchiveDir).catch(() => []);
-      for (const file of archiveDir) {
-        if (file.startsWith("files-") && file.endsWith(".zip.tmp")) {
-          const tempFilePath = path.join(this.prebuiltArchiveDir, file);
-          await fs.promises.unlink(tempFilePath).catch((err) => {
-            console.error(
-              `[FileService cleanupFiles] Error deleting temp archive ${tempFilePath}:`,
-              err,
-            );
-          });
-        }
-      }
-    } catch (err: any) {
-      console.error(`[FileService cleanupFiles] Error cleaning up archive files:`, err);
+  private async clearFiles(): Promise<void> {
+    const activeArchive = this.activeArchive;
+    if (activeArchive) {
+      activeArchive.output.destroy();
+      await activeArchive.done;
     }
 
     try {
@@ -336,93 +269,48 @@ export class FileService {
         );
       }
     }
-    console.log(`[FileService cleanupFiles] Files cleaned. Creating empty archive.`);
-    this.scheduleArchiveCreation();
   }
 
   public getBaseFilesPath(): string {
     return this.baseFilesPath;
   }
 
-  public async getPrebuiltArchivePath(): Promise<string> {
-    this.debouncedCreateArchive.cancel();
+  public streamArchive(onError: (code: string) => void): Readable | undefined {
+    if (this.activeArchive || this.filesCleanup) return undefined;
 
-    while (this.currentArchivePromise || this.archiveDirty) {
-      await (this.currentArchivePromise ?? this.startArchive());
-      this.debouncedCreateArchive.cancel();
-    }
-
-    return this.prebuiltArchivePath;
-  }
-
-  private async waitForArchiveToFinish(): Promise<void> {
-    if (!this.currentArchivePromise) return;
-
-    try {
-      await this.currentArchivePromise;
-    } catch (err) {
-      console.warn("[FileService cleanupFiles] Archive in progress failed before cleanup", {
-        code: getArchiveErrorCode(err),
-      });
-    }
-  }
-
-  private startArchive(): Promise<void> {
-    if (this.currentArchivePromise) {
-      return this.currentArchivePromise;
-    }
-
-    this.archiveDirty = false;
-    this.currentArchivePromise = this.buildArchive()
+    const archive = archiver("zip");
+    const output = new PassThrough();
+    const timeout = setTimeout(() => {
+      output.destroy(
+        Object.assign(new Error("File archive timed out"), { code: "ARCHIVE_TIMEOUT" }),
+      );
+    }, ARCHIVE_TIMEOUT_MS);
+    timeout.unref();
+    const done = this.writeArchive(archive, output)
       .catch((error: unknown) => {
-        this.archiveDirty = true;
-        console.error("[FileService] Archive build failed", { code: getArchiveErrorCode(error) });
-        throw error;
+        const code = getArchiveErrorCode(error) ?? "UNKNOWN";
+        if (code !== "ERR_STREAM_PREMATURE_CLOSE") onError(code);
       })
       .finally(() => {
-        this.currentArchivePromise = null;
+        clearTimeout(timeout);
+        this.activeArchive = undefined;
       });
-
-    return this.currentArchivePromise;
+    this.activeArchive = { output, done };
+    return output;
   }
 
-  private async buildArchive(): Promise<void> {
-    await fs.promises.mkdir(this.prebuiltArchiveDir, { recursive: true });
-    const stagingPath = path.join(this.prebuiltArchiveDir, `files-${randomUUID()}.zip.tmp`);
-    const archive = archiver("zip", { zlib: { level: 9 } });
-    const output = fs.createWriteStream(stagingPath, { flags: "wx" });
-    let ownsStagingFile = false;
-    output.once("open", () => {
-      ownsStagingFile = true;
-    });
-
-    try {
-      await this.writeArchive(archive, output);
-      await fs.promises.rename(stagingPath, this.prebuiltArchivePath);
-      ownsStagingFile = false;
-    } finally {
-      if (ownsStagingFile) {
-        try {
-          await fs.promises.unlink(stagingPath);
-        } catch (error) {
-          const code = getArchiveErrorCode(error);
-          if (code !== "ENOENT") {
-            console.warn("[FileService] Archive staging cleanup failed", { code });
-          }
-        }
-      }
-    }
-  }
-
-  private async writeArchive(archive: archiver.Archiver, output: fs.WriteStream): Promise<void> {
-    const closed = new Promise<void>((resolve) => output.once("close", resolve));
+  private async writeArchive(archive: archiver.Archiver, output: PassThrough): Promise<void> {
     const abort = new AbortController();
-    const writing = pipeline(archive, output);
-    const entries = this.appendArchiveDirectory(archive, this.baseFilesPath, abort.signal);
+    const writing = finished(archive);
+    archive.pipe(output);
+    const delivering = finished(output);
+    const entries = this.appendArchiveDirectory(archive, this.baseFilesPath, abort.signal, {
+      count: 0,
+    });
     const finalizing = entries.then(() => archive.finalize());
 
     try {
-      await Promise.all([writing, finalizing]);
+      await Promise.all([writing, finalizing, delivering]);
     } catch (error) {
       abort.abort();
       try {
@@ -433,14 +321,11 @@ export class FileService {
         });
       }
       archive.destroy();
-      output.destroy();
+      output.destroy(new Error("File archive failed"));
 
       // Archiver may leave finalize() pending after abort. Its rejection is already observed.
-      // Wait for the owned input and output streams to close before removing the staging file.
-      await Promise.allSettled([entries, writing]);
+      await Promise.allSettled([entries, writing, delivering]);
       throw error;
-    } finally {
-      await closed;
     }
   }
 
@@ -448,19 +333,26 @@ export class FileService {
     archive: archiver.Archiver,
     directory: string,
     signal: AbortSignal,
+    entries: { count: number },
   ): Promise<void> {
-    let names: string[];
+    let entriesOnDisk: fs.Dir;
     try {
-      names = await fs.promises.readdir(directory);
+      entriesOnDisk = await fs.promises.opendir(directory);
     } catch (error) {
       const code = getArchiveErrorCode(error);
       if (code === "ENOENT" || code === "ENOTDIR") return;
       throw error;
     }
 
-    for (const name of names) {
+    for await (const entry of entriesOnDisk) {
       signal.throwIfAborted();
-      const filePath = path.join(directory, name);
+      entries.count += 1;
+      if (entries.count > ARCHIVE_ENTRY_LIMIT) {
+        throw Object.assign(new Error("File archive entry limit exceeded"), {
+          code: "ARCHIVE_ENTRY_LIMIT",
+        });
+      }
+      const filePath = path.join(directory, entry.name);
       const stats = await fs.promises.lstat(filePath).catch((error: unknown) => {
         if (getArchiveErrorCode(error) === "ENOENT") return undefined;
         throw error;
@@ -472,7 +364,7 @@ export class FileService {
         await this.appendArchiveFile(archive, filePath, metadata, signal);
       } else if (stats.isDirectory()) {
         await this.appendArchiveEntry(archive, { ...metadata, name: metadata.name + "/" }, signal);
-        await this.appendArchiveDirectory(archive, filePath, signal);
+        await this.appendArchiveDirectory(archive, filePath, signal, entries);
       } else if (stats.isSymbolicLink()) {
         const target = await fs.promises.readlink(filePath);
         const link = {
@@ -504,8 +396,11 @@ export class FileService {
     signal: AbortSignal,
   ): Promise<void> {
     signal.throwIfAborted();
-    // Own the input stream so output failure can interrupt a backpressured file read.
-    const input = fs.createReadStream(filePath, { signal });
+    const file = await fs.promises.open(
+      filePath,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+    const input = file.createReadStream({ signal });
     const closed = new Promise<void>((resolve) => input.once("close", resolve));
 
     try {

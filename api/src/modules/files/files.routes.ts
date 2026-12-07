@@ -141,7 +141,7 @@ async function routes(server: FastifyInstance) {
       },
     },
     async (request: FastifyRequest<{ Params: { sessionId: string } }>, reply) =>
-      filesController.handleDownloadArchive(server, request, reply),
+      filesController.handleDownloadArchive(request, reply),
   );
 }
 
