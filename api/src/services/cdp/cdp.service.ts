@@ -884,6 +884,11 @@ export class CDPService extends EventEmitter {
           }
           abandon.signal.throwIfAborted();
 
+          if (config && current !== config) {
+            await FileService.getInstance().cleanupFiles();
+            abandon.signal.throwIfAborted();
+          }
+
           // Session context injection - should throw error if it fails
           if (this.launchConfig?.sessionContext) {
             this.logger.debug(
@@ -949,10 +954,8 @@ export class CDPService extends EventEmitter {
           (error) => categorizeError(error, "configuration validation"),
         );
 
-        // File cleanup - non-critical, log errors but continue
         this.logger.info("[CDPService] Cleaning up files before browser launch");
-        await executeOptional(
-          this.logger,
+        await executeCritical(
           async () => {
             await FileService.getInstance().cleanupFiles();
             this.logger.info("[CDPService] Files cleaned successfully before launch");

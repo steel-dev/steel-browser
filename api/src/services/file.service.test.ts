@@ -1,14 +1,15 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { buffer } from "node:stream/consumers";
 import { inflateRawSync } from "node:zlib";
 import Fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { FilesController } from "../modules/files/files.controller.js";
+import filesRoutes from "../modules/files/files.routes.js";
+import schemas from "../plugins/schemas.js";
 import { FileService } from "./file.service.js";
 
 function unzipFiles(buffer: Buffer, includeDirectories = false): Map<string, string> {
@@ -65,111 +66,251 @@ function unzipFiles(buffer: Buffer, includeDirectories = false): Map<string, str
 }
 
 describe("FileService session archives", () => {
-  let testDirectory: string | undefined;
+  const url = "/sessions/test/files.zip";
+  let testDirectory: string;
+  let server: ReturnType<typeof Fastify>;
 
   afterEach(async () => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
-    if (testDirectory) await fs.promises.rm(testDirectory, { recursive: true, force: true });
+    await server.close();
+    await fs.promises.rm(testDirectory, { recursive: true, force: true });
   });
 
-  async function createFileService() {
+  async function setup() {
     testDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "steel-files-archive-"));
-    return new FileService({ baseFilesPath: path.join(testDirectory, "files") });
+    const service = new FileService({ baseFilesPath: path.join(testDirectory, "files") });
+    server = Fastify();
+    server.decorate("fileService", service);
+    server.decorate("sessionService", { activeSession: { id: "test", status: "live" } } as never);
+    server.decorate("steelBrowserConfig", { apiReference: false });
+    await server.register(schemas);
+    await server.register(filesRoutes);
+    await server.ready();
+    return { service, root: service.getBaseFilesPath() };
   }
 
-  it("streams current entries through the archive route without staging a ZIP", async () => {
-    const service = await createFileService();
-    const root = service.getBaseFilesPath();
-    const createWriteStream = vi.spyOn(fs, "createWriteStream");
-    const createReadStream = vi.spyOn(fs.promises, "open");
+  it("streams a ZIP without staging writes and only serves the live session", async () => {
+    const { service, root } = await setup();
     const dir = vi.spyOn(fs.promises, "opendir");
     await service.saveFile({ filePath: "nested/file.txt", stream: Readable.from("content") });
     await fs.promises.mkdir(path.join(root, "empty"));
     await fs.promises.writeFile(path.join(root, ".hidden"), "hidden");
     await fs.promises.symlink("nested/file.txt", path.join(root, "link"));
-    createWriteStream.mockClear();
+    await fs.promises.symlink("../outside.txt", path.join(root, "outside"));
+    await fs.promises.writeFile(path.join(testDirectory, "outside.txt"), "private");
+
+    const open = vi.spyOn(fs.promises, "open");
+    const head = await server.inject({ method: "HEAD", url });
+    expect(head.statusCode).toBe(405);
+    expect(head.headers.allow).toBe("GET");
+    expect((await server.inject("/sessions/wrong/files.zip")).statusCode).toBe(404);
+    server.sessionService.activeSession.status = "idle";
+    expect((await server.inject(url)).statusCode).toBe(404);
+    server.sessionService.activeSession.status = "live";
     expect(dir).not.toHaveBeenCalled();
 
-    const server = Fastify();
-    const controller = new FilesController(service);
-    server.get<{ Params: { sessionId: string } }>(
-      "/sessions/:sessionId/files.zip",
-      (request, reply) => controller.handleDownloadArchive(request, reply),
+    const response = await server.inject(url);
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toBe("application/zip");
+    expect(response.headers["content-disposition"]).toBe('attachment; filename="files.zip"');
+    expect(response.headers["content-length"]).toBeUndefined();
+    expect(unzipFiles(response.rawPayload, true)).toEqual(
+      new Map([
+        ["nested/", ""],
+        ["nested/file.txt", "content"],
+        ["empty/", ""],
+        [".hidden", "hidden"],
+        ["link", "nested/file.txt"],
+      ]),
     );
+    const canonicalRoot = await fs.promises.realpath(root);
+    expect(open.mock.calls.map(([file]) => file).sort()).toEqual([
+      path.join(canonicalRoot, ".hidden"),
+      path.join(canonicalRoot, "nested/file.txt"),
+    ]);
+    expect(await fs.promises.readdir(testDirectory)).toEqual(["files", "outside.txt"]);
+  });
 
+  it("returns a generic 500 for an early read failure and can retry", async () => {
+    const { root } = await setup();
+    const file = path.join(root, "input.txt");
+    await fs.promises.writeFile(file, "content");
+    vi.spyOn(fs.promises, "open").mockRejectedValueOnce(
+      Object.assign(new Error(file), { code: "EIO" }),
+    );
+    const failed = await server.inject(url);
+    expect(failed.statusCode).toBe(500);
+    expect(failed.json()).toEqual({
+      code: "ARCHIVE_FAILED",
+      message: "Failed to build file archive",
+    });
+    expect(unzipFiles((await server.inject(url)).rawPayload)).toEqual(
+      new Map([["input.txt", "content"]]),
+    );
+  });
+
+  it("rejects an over-limit archive before opening any data files", async () => {
+    const { root } = await setup();
+    const file = path.join(root, "large.bin");
+    await fs.promises.writeFile(file, "");
+    const stats = await fs.promises.lstat(file);
+    stats.size = 20 * 1024 ** 3 + 1;
+    vi.spyOn(fs.promises, "lstat").mockResolvedValueOnce(stats);
+    const open = vi.spyOn(fs.promises, "open");
+    const response = await server.inject(url);
+    expect(response.statusCode).toBe(413);
+    expect(response.json().code).toBe("ARCHIVE_BYTE_LIMIT");
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("admits three requests, rejects a fourth and reports inactivity before headers", async () => {
+    await setup();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { promise: unblock, resolve } = Promise.withResolvers<void>();
+    const openDir = fs.promises.opendir;
+    const opendir = vi.spyOn(fs.promises, "opendir").mockImplementation(async (...args) => {
+      await unblock;
+      return openDir(...args);
+    });
+    const requests = Array.from({ length: 3 }, () =>
+      server.inject(url).then((response) => response),
+    );
     try {
-      const url = "/sessions/test/files.zip";
-      const head = await server.inject({ method: "HEAD", url });
-      expect(head.statusCode).toBe(200);
-      expect(dir).not.toHaveBeenCalled();
-      const response = await server.inject(url);
-      expect(response.statusCode).toBe(200);
-      expect(response.headers["content-type"]).toBe("application/zip");
-      expect(response.headers["content-disposition"]).toBe('attachment; filename="files.zip"');
-      expect(unzipFiles(response.rawPayload, true)).toEqual(
-        new Map([
-          ["nested/", ""],
-          ["nested/file.txt", "content"],
-          ["empty/", ""],
-          [".hidden", "hidden"],
-          ["link", "nested/file.txt"],
-        ]),
-      );
-      expect(createWriteStream).not.toHaveBeenCalled();
-      expect(createReadStream).toHaveBeenCalledTimes(2);
+      for (let attempt = 0; opendir.mock.calls.length < 3 && attempt < 50; attempt++) {
+        await new Promise<void>((done) => setImmediate(done));
+      }
+      expect(opendir).toHaveBeenCalledTimes(3);
+      const busy = await server.inject(url);
+      expect(busy.statusCode).toBe(503);
+      expect(busy.json().code).toBe("ARCHIVE_BUSY");
+      await vi.advanceTimersByTimeAsync(15_001);
+      const results = await Promise.all(requests);
+      for (const result of results) {
+        expect(result.statusCode).toBe(503);
+        expect(result.json().code).toBe("ARCHIVE_IDLE_TIMEOUT");
+      }
     } finally {
-      await server.close();
+      opendir.mockRestore();
+      resolve();
+      await Promise.allSettled(requests);
     }
   });
 
-  it("cancels a backpressured archive on disconnect or cleanup and releases the slot", async () => {
-    const service = await createFileService();
-    const file = path.join(service.getBaseFilesPath(), "large.bin");
-    await fs.promises.writeFile(file, randomBytes(4 * 1024 * 1024));
-    const original = fs.promises.open;
-    let inputClosed: Promise<unknown> | undefined;
+  it("closes an active input when the HTTP client disconnects", async () => {
+    const { root } = await setup();
+    const address = await server.listen({ port: 0, host: "127.0.0.1" });
+    const file = path.join(root, "large.bin");
+    await fs.promises.writeFile(file, randomBytes(16 * 1024 * 1024));
+    const open = fs.promises.open;
+    const closed = vi.fn();
     vi.spyOn(fs.promises, "open").mockImplementation(async (...args) => {
-      const handle = await original(...args);
-      const createReadStream = handle.createReadStream.bind(handle);
+      const handle = await open(...args);
+      const read = handle.createReadStream.bind(handle);
       vi.spyOn(handle, "createReadStream").mockImplementation((options) => {
-        const input = createReadStream(options);
-        inputClosed = new Promise<void>((resolve) => input.once("close", resolve));
-        return input;
+        const stream = read(options);
+        stream.once("close", closed);
+        return stream;
       });
       return handle;
     });
 
-    const onError = vi.fn();
-    const first = service.streamArchive(onError)!;
-    await vi.waitFor(() => expect(inputClosed).toBeDefined());
-    expect(service.streamArchive(onError)).toBeUndefined();
-    first.destroy();
-    await inputClosed;
-    expect(await fs.promises.stat(file)).toMatchObject({ size: 4 * 1024 * 1024 });
-    expect(onError).not.toHaveBeenCalled();
-
-    let second: ReturnType<FileService["streamArchive"]>;
-    await vi.waitFor(() => {
-      second = service.streamArchive(onError);
-      expect(second).toBeDefined();
+    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      http.get(address + url, resolve).once("error", reject);
     });
-    await service.cleanupFiles();
-    expect(second?.destroyed).toBe(true);
-    expect(unzipFiles(await buffer(service.streamArchive(onError)!))).toEqual(new Map());
+    expect(response.statusCode).toBe(200);
+    response.destroy();
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    expect(await fs.promises.stat(file)).toMatchObject({ size: 16 * 1024 * 1024 });
   });
 
-  it("reports an input failure by code, hides its path and lets a later request retry", async () => {
-    const service = await createFileService();
-    const file = path.join(service.getBaseFilesPath(), "input.txt");
+  it("ends the HTTP response as incomplete after a mid-stream read error", async () => {
+    const { root } = await setup();
+    const address = await server.listen({ port: 0, host: "127.0.0.1" });
+    await fs.promises.writeFile(path.join(root, "one.txt"), "one");
+    await fs.promises.writeFile(path.join(root, "two.txt"), "two");
+    const { promise: responseStarted, resolve } = Promise.withResolvers<void>();
+    const open = fs.promises.open;
+    vi.spyOn(fs.promises, "open")
+      .mockImplementationOnce(open)
+      .mockImplementationOnce(async () => {
+        await responseStarted;
+        throw Object.assign(new Error("disk read failed"), { code: "EIO" });
+      });
+
+    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      http.get(address + url, resolve).once("error", reject);
+    });
+    const closed = new Promise<void>((done) => response.once("close", done));
+    response.on("error", () => {});
+    response.resume();
+    resolve();
+    await closed;
+    expect(response.statusCode).toBe(200);
+    expect(response.complete).toBe(false);
+  });
+
+  it("bounds a growing file to the size observed on its open handle", async () => {
+    const { root } = await setup();
+    const file = path.join(root, "growing.txt");
+    await fs.promises.writeFile(file, "original");
+    const open = fs.promises.open;
+    vi.spyOn(fs.promises, "open").mockImplementationOnce(async (...args) => {
+      const handle = await open(...args);
+      const read = handle.createReadStream.bind(handle);
+      vi.spyOn(handle, "createReadStream").mockImplementationOnce((options) => {
+        fs.appendFileSync(file, " appended");
+        return read(options);
+      });
+      return handle;
+    });
+    const response = await server.inject(url);
+    expect(response.statusCode).toBe(200);
+    expect(unzipFiles(response.rawPayload)).toEqual(new Map([["growing.txt", "original"]]));
+    expect(await fs.promises.readFile(file, "utf8")).toBe("original appended");
+  });
+
+  it("rejects an over-limit entry count before sending response bytes", async () => {
+    await setup();
+    vi.spyOn(fs.promises, "opendir").mockResolvedValueOnce({
+      async *[Symbol.asyncIterator]() {
+        for (let index = 0; index <= 50_000; index++) yield { name: "skipped\\name" };
+      },
+    } as fs.Dir);
+    const response = await server.inject(url);
+    expect(response.statusCode).toBe(413);
+    expect(response.json().code).toBe("ARCHIVE_ENTRY_LIMIT");
+  });
+
+  it("releases the archive slot even when error logging throws", async () => {
+    const { service, root } = await setup();
+    await fs.promises.writeFile(path.join(root, "input.txt"), "content");
+    vi.spyOn(fs.promises, "open").mockRejectedValueOnce(new Error("cannot open file"));
+    const logger = {
+      error: vi.fn(() => {
+        throw new Error("log transport failed");
+      }),
+    };
+    const archive = service.streamArchive(logger)!;
+    await expect(archive.ready).rejects.toThrow("File archive failed");
+    await vi.waitFor(() => expect(logger.error).toHaveBeenCalledOnce());
+    await service.cleanupFiles();
+    expect((await server.inject(url)).statusCode).toBe(200);
+  });
+
+  it("returns 500 on failed cleanup and allows cleanup to be retried", async () => {
+    const { root } = await setup();
+    const file = path.join(root, "input.txt");
     await fs.promises.writeFile(file, "content");
-    const failure = Object.assign(new Error(file), { code: "EIO" });
-    const open = vi.spyOn(fs.promises, "open").mockRejectedValueOnce(failure);
-    const onError = vi.fn();
-    await expect(buffer(service.streamArchive(onError)!)).rejects.toThrow(/^File archive failed$/);
-    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith("EIO"));
-    open.mockRestore();
-    expect(unzipFiles(await buffer(service.streamArchive(onError)!))).toEqual(
-      new Map([["input.txt", "content"]]),
+    vi.spyOn(fs.promises, "rm").mockRejectedValueOnce(
+      Object.assign(new Error(file), { code: "EACCES" }),
     );
+    const request = { method: "DELETE", url: "/sessions/test/files" } as const;
+    const failed = await server.inject(request);
+    expect(failed.statusCode).toBe(500);
+    expect(failed.json()).toEqual({ message: "Failed to clear session files" });
+    expect(await fs.promises.readdir(root)).toEqual(["input.txt"]);
+    expect((await server.inject(request)).statusCode).toBe(204);
+    expect(await fs.promises.readdir(root)).toEqual([]);
   });
 });

@@ -10,7 +10,7 @@ import path from "path";
 import { Readable } from "stream";
 import { pipeline } from "node:stream/promises";
 import { v4 as uuidv4 } from "uuid";
-import { FileService } from "../../services/file.service.js";
+import { FileService, getArchiveErrorCode } from "../../services/file.service.js";
 import { attachmentContentDisposition } from "../../utils/content-disposition.js";
 import { getErrors } from "../../utils/errors.js";
 
@@ -44,6 +44,9 @@ export class FilesController {
     reply: FastifyReply,
   ) {
     let tempFilePath: string | null = null;
+    const session = server.sessionService.activeSession;
+    const canWrite = () =>
+      server.sessionService.activeSession === session && session.status === "live";
 
     try {
       if (!request.isMultipart()) {
@@ -104,6 +107,10 @@ export class FilesController {
           finalPath = filePath;
         }
 
+        if (!canWrite()) {
+          await fs.promises.unlink(tempFilePath).catch(() => {});
+          return reply.code(404).send({ message: "Session not found" });
+        }
         const readStream = fs.createReadStream(tempFilePath);
         saveFileResult = await this.fileService.saveFile({
           filePath: finalPath,
@@ -129,6 +136,10 @@ export class FilesController {
         }
 
         const { stream } = await this.createStreamFromUrl(fileUrl);
+        if (!canWrite()) {
+          stream.destroy();
+          return reply.code(404).send({ message: "Session not found" });
+        }
         saveFileResult = await this.fileService.saveFile({
           filePath: finalPath,
           stream,
@@ -275,16 +286,19 @@ export class FilesController {
   }
 
   async handleFileDeleteAll(
-    server: FastifyInstance,
+    _server: FastifyInstance,
     request: FastifyRequest<{ Params: { sessionId: string } }>,
     reply: FastifyReply,
   ) {
     try {
       await this.fileService.cleanupFiles();
       return reply.code(204).send();
-    } catch (e: unknown) {
-      const error = getErrors(e);
-      return reply.code(500).send({ success: false, message: error });
+    } catch (error: unknown) {
+      request.log.error({ code: getArchiveErrorCode(error) }, "File cleanup failed");
+      return reply
+        .header("x-steel-file-error", "FILES_CLEANUP_FAILED")
+        .code(500)
+        .send({ message: "Failed to clear session files" });
     }
   }
 
@@ -293,21 +307,47 @@ export class FilesController {
     reply: FastifyReply,
   ) {
     if (request.method === "HEAD") {
-      return reply
-        .type("application/zip")
-        .header("Content-Disposition", 'attachment; filename="files.zip"')
-        .send();
+      return reply.header("Allow", "GET").code(405).send();
     }
 
-    const stream = this.fileService.streamArchive((code) => {
-      request.log.error({ code }, "File archive stream failed");
-    });
-    if (!stream) {
-      return reply.code(503).send({ message: "File archive is busy" });
+    const archive = this.fileService.streamArchive(request.log);
+    if (!archive) {
+      return reply
+        .header("x-steel-file-error", "ARCHIVE_BUSY")
+        .code(503)
+        .send({ code: "ARCHIVE_BUSY", message: "File archive is busy" });
+    }
+
+    const cancel = () => archive.stream.destroy();
+    reply.raw.once("close", cancel);
+    archive.stream.once("close", () => reply.raw.removeListener("close", cancel));
+
+    try {
+      await archive.ready;
+      if (archive.stream.errored) throw archive.stream.errored;
+    } catch (error) {
+      if (reply.raw.destroyed) return reply;
+      const code = getArchiveErrorCode(error);
+      if (code === "ARCHIVE_ENTRY_LIMIT" || code === "ARCHIVE_BYTE_LIMIT") {
+        return reply
+          .header("x-steel-file-error", code)
+          .code(413)
+          .send({ code, message: "Session files exceed the ZIP archive limit" });
+      }
+      if (code === "ARCHIVE_IDLE_TIMEOUT") {
+        return reply
+          .header("x-steel-file-error", code)
+          .code(503)
+          .send({ code, message: "File archive timed out" });
+      }
+      return reply
+        .header("x-steel-file-error", "ARCHIVE_FAILED")
+        .code(500)
+        .send({ code: "ARCHIVE_FAILED", message: "Failed to build file archive" });
     }
 
     reply.type("application/zip");
     reply.header("Content-Disposition", 'attachment; filename="files.zip"');
-    return reply.send(stream);
+    return reply.send(archive.stream);
   }
 }

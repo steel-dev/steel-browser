@@ -1,12 +1,28 @@
 import fastifyMultipart from "@fastify/multipart";
 import { FastifyInstance, FastifyRequest } from "fastify";
 import { $ref } from "../../plugins/schemas.js";
-import { FileService } from "../../services/file.service.js";
 import { MB } from "../../utils/size.js";
 import { FilesController } from "./files.controller.js";
 
+const archiveError = {
+  type: "object",
+  required: ["code", "message"],
+  properties: {
+    code: { type: "string" },
+    message: { type: "string" },
+  },
+} as const;
+
 async function routes(server: FastifyInstance) {
-  const filesController = new FilesController(FileService.getInstance());
+  const filesController = new FilesController(server.fileService);
+
+  server.addHook("onRequest", async (request, reply) => {
+    const session = server.sessionService.activeSession;
+    const { sessionId } = request.params as { sessionId: string };
+    if (session.id !== sessionId || session.status !== "live") {
+      return reply.code(404).send({ message: "Session not found" });
+    }
+  });
 
   await server.register(fastifyMultipart, {
     limits: {
@@ -136,8 +152,10 @@ async function routes(server: FastifyInstance) {
       schema: {
         operationId: "download_archive",
         summary: "Download archive",
-        description: "Download all files from the session as a zip archive.",
+        description:
+          "Stream a ZIP of the live session files, up to 50,000 entries and 20 GiB before compression.",
         tags: ["Files"],
+        response: { 413: archiveError, 500: archiveError, 503: archiveError },
       },
     },
     async (request: FastifyRequest<{ Params: { sessionId: string } }>, reply) =>

@@ -31,10 +31,8 @@
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "dependencies": {
-    "@types/lodash-es": "^4.17.12",
     "fastify": "^5.12.8",
-    "husky": "^9.1.7",
-    "lodash-es": "^4.17.21"
+    "husky": "^9.1.7"
   },
   "overrides": {
     "tar-fs": ">=3.1.1",
