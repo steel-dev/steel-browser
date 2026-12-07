@@ -24,7 +24,7 @@ import puppeteer, {
 } from "puppeteer-core";
 import { Duplex } from "stream";
 import { env } from "../../env.js";
-import { loadFingerprintScript } from "../../scripts/index.js";
+import { isFingerprintReinjectionRace, loadFingerprintScript } from "../../scripts/index.js";
 import { traceable, tracer } from "../../telemetry/tracer.js";
 import { BrowserEventType, BrowserLauncherOptions, EmitEvent } from "../../types/index.js";
 import type { SessionReusePolicy } from "../../types/browser.js";
@@ -1798,7 +1798,12 @@ export class CDPService extends EventEmitter {
           }>),
       });
       await page.evaluateOnNewDocument(script);
-      if (this.launchConfig?.runtimeSettingsApplied) await page.evaluate(script);
+      if (this.launchConfig?.runtimeSettingsApplied) {
+        await page.evaluate(script).catch((error) => {
+          if (!isFingerprintReinjectionRace(error)) throw error;
+          this.logger.debug({ err: error }, "[Fingerprint] Page navigated during injection");
+        });
+      }
     } catch (error) {
       if (this.launchConfig?.runtimeSettingsApplied) throw error;
       if (isTargetClosedError(error) || page.isClosed()) {
