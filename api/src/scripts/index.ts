@@ -12,6 +12,13 @@ export const loadScript = (scriptName: string): string => {
 const FIXED_VERSION = "WebGL 1.0 (OpenGL ES 2.0 Chromium)";
 const FIXED_SHADING_LANGUAGE_VERSION = "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)";
 
+// Re-running the script after a navigation fails on its top-level consts or loses the context.
+// Both are harmless once evaluateOnNewDocument has registered it.
+export const isFingerprintReinjectionRace = (error: unknown): boolean =>
+  /Identifier 'FIXED_\w+' has already been declared|Execution context was destroyed/.test(
+    String(error),
+  );
+
 export const loadFingerprintScript = ({
   fixedVendor,
   fixedRenderer,
