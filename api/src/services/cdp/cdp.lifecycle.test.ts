@@ -298,7 +298,11 @@ describe("CDPService lifecycle hook ownership", () => {
     await plain.service.launch();
     expect(launched().args).toContain("--disable-extensions-except=/extensions/recorder");
     expect(launched().args!.join(" ")).not.toContain("SpareRendererForSitePerProcess");
-    expect(launched().ignoreDefaultArgs).toEqual(["--enable-automation"]);
+    expect(launched().ignoreDefaultArgs).toEqual([
+      "--enable-automation",
+      "--hide-scrollbars",
+      "--disable-ipc-flooding-protection",
+    ]);
     await plain.service.shutdown(ShutdownReason.SESSION_END);
 
     const reusable = lifecycleFixture();
