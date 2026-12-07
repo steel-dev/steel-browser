@@ -333,6 +333,10 @@ export class SessionService {
     return this.activeSession;
   }
 
+  public browserEmulatesDevice(): boolean {
+    return this.cdpService.browserEmulatesDevice();
+  }
+
   public setProxyFactory(factory: ProxyFactory) {
     this.proxyFactory = factory;
   }
