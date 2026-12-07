@@ -1926,7 +1926,7 @@ export class CDPService extends EventEmitter {
         screenOrientation:
           screen.height > screen.width
             ? { angle: 0, type: "portraitPrimary" }
-            : { angle: 90, type: "landscapePrimary" },
+            : { angle: isMobile ? 90 : 0, type: "landscapePrimary" },
         deviceScaleFactor: screen.devicePixelRatio,
       },
       touch: isMobile ? { enabled: true, maxTouchPoints } : null,
