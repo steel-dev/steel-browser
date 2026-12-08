@@ -311,11 +311,16 @@ export class FilesController {
     }
 
     const archive = this.fileService.streamArchive(request.log);
-    if (!archive) {
+    if ("code" in archive) {
       return reply
-        .header("x-steel-file-error", "ARCHIVE_BUSY")
-        .code(503)
-        .send({ code: "ARCHIVE_BUSY", message: "File archive is busy" });
+        .header("x-steel-file-error", archive.code)
+        .header("Retry-After", archive.retryAfter)
+        .code(archive.status)
+        .send({
+          code: archive.code,
+          message:
+            archive.status === 429 ? "File archive rate limit exceeded" : "File archive is busy",
+        });
     }
 
     const cancel = () => archive.stream.destroy();
@@ -337,6 +342,7 @@ export class FilesController {
       if (code === "ARCHIVE_IDLE_TIMEOUT") {
         return reply
           .header("x-steel-file-error", code)
+          .header("Retry-After", 1)
           .code(503)
           .send({ code, message: "File archive timed out" });
       }

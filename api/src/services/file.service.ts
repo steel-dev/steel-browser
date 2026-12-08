@@ -7,6 +7,7 @@ import { tmpdir } from "os";
 import path, { resolve } from "path";
 import { addAbortSignal, Readable, Transform } from "node:stream";
 import { env } from "../env.js";
+import { SessionFilesCleanupError } from "./cdp/errors/launch-errors.js";
 
 export function getArchiveErrorCode(error: unknown): string | undefined {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -20,10 +21,27 @@ const ARCHIVE_ENTRY_LIMIT = 50_000;
 const ARCHIVE_BYTE_LIMIT = 20 * 1024 ** 3;
 
 type ArchiveEntry = {
-  filePath: string;
   metadata: archiver.EntryData;
-  stats: fs.Stats;
+  file?: { path: string; size: number; dev: number; ino: number };
 };
+
+type ArchiveScan = {
+  entries: ArchiveEntry[];
+  count: number;
+  bytes: number;
+  skipped: number;
+};
+
+function canSkipArchiveEntry(error: unknown) {
+  const code = getArchiveErrorCode(error);
+  return (
+    code === "ENOENT" ||
+    code === "ENOTDIR" ||
+    code === "EACCES" ||
+    code === "EPERM" ||
+    code === "ELOOP"
+  );
+}
 
 function archiveError(code: string) {
   return Object.assign(new Error("File archive failed"), { code });
@@ -280,12 +298,27 @@ export class FileService {
     for (const upload of this.activeUploads.keys()) upload.abort();
     await Promise.allSettled([...this.activeArchives.values(), ...this.activeUploads.values()]);
 
-    await fs.promises.mkdir(this.baseFilesPath, { recursive: true });
-    for (const file of await fs.promises.readdir(this.baseFilesPath)) {
-      await fs.promises.rm(path.join(this.baseFilesPath, file), { recursive: true, force: true });
-    }
-    if ((await fs.promises.readdir(this.baseFilesPath)).length > 0) {
-      throw archiveError("FILES_CLEANUP_INCOMPLETE");
+    try {
+      await fs.promises.mkdir(this.baseFilesPath, { recursive: true });
+      let failure: unknown;
+      for (const file of await fs.promises.readdir(this.baseFilesPath)) {
+        try {
+          await fs.promises.rm(path.join(this.baseFilesPath, file), {
+            recursive: true,
+            force: true,
+            maxRetries: 2,
+            retryDelay: 100,
+          });
+        } catch (error) {
+          failure ??= error;
+        }
+      }
+      if ((await fs.promises.readdir(this.baseFilesPath)).length > 0) {
+        throw new SessionFilesCleanupError(failure);
+      }
+    } catch (error) {
+      if (error instanceof SessionFilesCleanupError) throw error;
+      throw new SessionFilesCleanupError(error);
     }
   }
 
@@ -293,15 +326,22 @@ export class FileService {
     return this.baseFilesPath;
   }
 
-  public streamArchive(logger: Pick<FastifyBaseLogger, "error">) {
+  public streamArchive(
+    logger: Pick<FastifyBaseLogger, "error" | "warn">,
+  ):
+    | { stream: Transform; ready: Promise<void> }
+    | { code: "ARCHIVE_BUSY" | "ARCHIVE_RATE_LIMIT"; status: 503 | 429; retryAfter: number } {
     const now = performance.now();
     this.archiveStarts = this.archiveStarts.filter((start) => now - start < 60_000);
-    if (
-      this.filesCleanup ||
-      this.activeArchives.size >= ARCHIVE_CONCURRENCY ||
-      this.archiveStarts.length >= ARCHIVE_REQUESTS_PER_MINUTE
-    ) {
-      return undefined;
+    if (this.filesCleanup || this.activeArchives.size >= ARCHIVE_CONCURRENCY) {
+      return { code: "ARCHIVE_BUSY", status: 503, retryAfter: 1 } as const;
+    }
+    if (this.archiveStarts.length >= ARCHIVE_REQUESTS_PER_MINUTE) {
+      return {
+        code: "ARCHIVE_RATE_LIMIT",
+        status: 429,
+        retryAfter: Math.ceil((60_000 - (now - this.archiveStarts[0])) / 1000),
+      } as const;
     }
     this.archiveStarts.push(now);
 
@@ -319,7 +359,15 @@ export class FileService {
     const ready = Promise.race([once(stream, "readable"), finished(stream)]).then(() => undefined);
     void ready.catch(() => {});
 
-    const done = this.writeArchive(stream)
+    const done = this.writeArchive(
+      stream,
+      () => timeout.refresh(),
+      (skipped) => {
+        try {
+          logger.warn({ skipped }, "File archive omitted entries");
+        } catch {}
+      },
+    )
       .catch((error: unknown) => {
         const code = getArchiveErrorCode(error) ?? "UNKNOWN";
         if (code === "ERR_STREAM_PREMATURE_CLOSE") return;
@@ -337,14 +385,18 @@ export class FileService {
     return { stream, ready };
   }
 
-  private async writeArchive(output: Transform): Promise<void> {
+  private async writeArchive(
+    output: Transform,
+    progress: () => void,
+    reportSkipped: (skipped: number) => void,
+  ): Promise<void> {
     const abort = new AbortController();
     const archive = archiver("zip", { zlib: { level: 1 } });
     const delivering = finished(output);
     const writing = finished(archive);
     archive.pipe(output);
 
-    const entries = this.writeArchiveEntries(archive, abort.signal);
+    const entries = this.writeArchiveEntries(archive, abort.signal, progress, reportSkipped);
     const finalizing = entries.then(() => archive.finalize());
 
     try {
@@ -364,61 +416,120 @@ export class FileService {
     }
   }
 
-  private async writeArchiveEntries(archive: archiver.Archiver, signal: AbortSignal) {
-    const entries: ArchiveEntry[] = [];
-    const budget = { count: 0, bytes: 0 };
+  private async writeArchiveEntries(
+    archive: archiver.Archiver,
+    signal: AbortSignal,
+    progress: () => void,
+    reportSkipped: (skipped: number) => void,
+  ) {
+    const scan: ArchiveScan = { entries: [], count: 0, bytes: 0, skipped: 0 };
     const root = await fs.promises.realpath(this.baseFilesPath);
-    await this.inspectArchiveDirectory(root, root, entries, budget, signal);
+    await this.inspectArchiveDirectory(root, root, scan, signal, progress);
 
-    for (const entry of entries) {
-      signal.throwIfAborted();
-      if (entry.stats.isFile()) {
-        await this.appendArchiveFile(archive, entry, signal);
-      } else {
-        await this.appendArchiveEntry(archive, entry.metadata, signal);
+    let written = 0;
+    try {
+      for (const entry of scan.entries) {
+        signal.throwIfAborted();
+        if (entry.file) {
+          if (!(await this.appendArchiveFile(archive, entry.metadata, entry.file, signal))) {
+            scan.skipped++;
+            continue;
+          }
+        } else {
+          await this.appendArchiveEntry(archive, entry.metadata, signal);
+        }
+        written++;
       }
+
+      if (!scan.skipped) return;
+      if (!written) throw archiveError("ARCHIVE_ALL_ENTRIES_SKIPPED");
+
+      const names = new Set(
+        scan.entries.map(({ metadata }) =>
+          metadata.name.replace(/\/$/, "").split("/")[0].toLowerCase(),
+        ),
+      );
+      let name = "steel-archive-skipped.json";
+      for (let index = 1; names.has(name); index++) {
+        name = `steel-archive-skipped-${index}.json`;
+      }
+      await this.appendArchiveEntry(
+        archive,
+        { name },
+        signal,
+        Buffer.from(JSON.stringify({ skippedEntries: scan.skipped })),
+      );
+    } finally {
+      if (scan.skipped) reportSkipped(scan.skipped);
     }
   }
 
   private async inspectArchiveDirectory(
     root: string,
     directory: string,
-    entries: ArchiveEntry[],
-    budget: { count: number; bytes: number },
+    scan: ArchiveScan,
     signal: AbortSignal,
+    progress: () => void,
+    metadata?: archiver.EntryData,
   ): Promise<void> {
     signal.throwIfAborted();
-    const directoryEntries = await fs.promises.opendir(directory);
+    const directoryEntries = await fs.promises.opendir(directory).catch((error: unknown) => {
+      if (metadata && canSkipArchiveEntry(error)) return undefined;
+      throw error;
+    });
+    if (!directoryEntries) {
+      scan.skipped++;
+      return;
+    }
+    if (metadata) scan.entries.push({ metadata });
     for await (const entry of directoryEntries) {
       signal.throwIfAborted();
-      if (++budget.count > ARCHIVE_ENTRY_LIMIT) throw archiveError("ARCHIVE_ENTRY_LIMIT");
-      if (entry.name.includes("\\")) continue;
+      progress();
+      if (++scan.count > ARCHIVE_ENTRY_LIMIT) throw archiveError("ARCHIVE_ENTRY_LIMIT");
+      if (entry.name.includes("\\")) {
+        scan.skipped++;
+        continue;
+      }
 
       const filePath = path.join(directory, entry.name);
-      const stats = await fs.promises.lstat(filePath);
+      const stats = await fs.promises.lstat(filePath).catch((error: unknown) => {
+        if (canSkipArchiveEntry(error)) return undefined;
+        throw error;
+      });
+      if (!stats) {
+        scan.skipped++;
+        continue;
+      }
       const name = path.relative(root, filePath);
-      const metadata = { name, stats };
+      const entryMetadata = { name, date: stats.mtime, mode: stats.mode };
 
       if (stats.isFile()) {
-        budget.bytes += stats.size;
-        if (budget.bytes > ARCHIVE_BYTE_LIMIT) throw archiveError("ARCHIVE_BYTE_LIMIT");
-        entries.push({ filePath, metadata, stats });
+        scan.bytes += stats.size;
+        if (scan.bytes > ARCHIVE_BYTE_LIMIT) throw archiveError("ARCHIVE_BYTE_LIMIT");
+        const { size, dev, ino } = stats;
+        scan.entries.push({ metadata: entryMetadata, file: { path: filePath, size, dev, ino } });
       } else if (stats.isDirectory()) {
-        entries.push({ filePath, metadata: { ...metadata, name: name + "/" }, stats });
-        await this.inspectArchiveDirectory(root, filePath, entries, budget, signal);
+        await this.inspectArchiveDirectory(root, filePath, scan, signal, progress, {
+          ...entryMetadata,
+          name: name + "/",
+        });
       } else if (stats.isSymbolicLink()) {
         const target = await fs.promises.realpath(filePath).catch((error: unknown) => {
-          const code = getArchiveErrorCode(error);
-          if (code === "ENOENT" || code === "ELOOP") return undefined;
+          if (canSkipArchiveEntry(error)) return undefined;
           throw error;
         });
-        if (!target?.startsWith(root + path.sep) || target.includes("\\")) continue;
+        if (!target?.startsWith(root + path.sep) || target.includes("\\")) {
+          scan.skipped++;
+          continue;
+        }
         const link = {
-          ...metadata,
+          ...entryMetadata,
           type: "symlink",
           linkname: path.relative(directory, target),
         };
-        entries.push({ filePath, metadata: link, stats });
+        scan.entries.push({ metadata: link });
+      } else {
+        scan.skipped++;
       }
     }
   }
@@ -427,49 +538,50 @@ export class FileService {
     archive: archiver.Archiver,
     metadata: archiver.EntryData,
     signal: AbortSignal,
+    content = Buffer.alloc(0),
   ): Promise<void> {
     signal.throwIfAborted();
     await Promise.all([
       once(archive, "entry", { signal }),
-      Promise.resolve().then(() => archive.append(Buffer.alloc(0), metadata)),
+      Promise.resolve().then(() => archive.append(content, metadata)),
     ]);
   }
 
   private async appendArchiveFile(
     archive: archiver.Archiver,
-    entry: ArchiveEntry,
+    metadata: archiver.EntryData,
+    entry: NonNullable<ArchiveEntry["file"]>,
     signal: AbortSignal,
-  ): Promise<void> {
-    const file = await fs.promises.open(
-      entry.filePath,
-      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
-    );
+  ): Promise<boolean> {
+    const file = await fs.promises
+      .open(entry.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+      .catch((error: unknown) => {
+        if (canSkipArchiveEntry(error)) return undefined;
+        throw error;
+      });
+    if (!file) return false;
     try {
       const stats = await file.stat();
       signal.throwIfAborted();
-      if (
-        !stats.isFile() ||
-        stats.dev !== entry.stats.dev ||
-        stats.ino !== entry.stats.ino ||
-        stats.size > entry.stats.size
-      ) {
-        throw archiveError("ARCHIVE_FILE_CHANGED");
-      }
-      const metadata = { ...entry.metadata, stats };
-      if (stats.size === 0) {
-        await this.appendArchiveEntry(archive, metadata, signal);
-        return;
+      if (!stats.isFile() || stats.dev !== entry.dev || stats.ino !== entry.ino) return false;
+
+      const size = Math.min(stats.size, entry.size);
+      const fileMetadata = { ...metadata, date: stats.mtime, mode: stats.mode };
+      if (!size) {
+        await this.appendArchiveEntry(archive, fileMetadata, signal);
+        return true;
       }
 
-      const input = file.createReadStream({ signal, start: 0, end: stats.size - 1 });
+      const input = file.createReadStream({ signal, start: 0, end: size - 1 });
       const closed = new Promise<void>((resolve) => input.once("close", resolve));
       try {
         await Promise.all([
           once(archive, "entry", { signal }),
           finished(input),
-          Promise.resolve().then(() => archive.append(input, metadata)),
+          Promise.resolve().then(() => archive.append(input, fileMetadata)),
         ]);
-        if (input.bytesRead !== stats.size) throw archiveError("ARCHIVE_FILE_CHANGED");
+        if (input.bytesRead !== size) throw archiveError("ARCHIVE_FILE_CHANGED");
+        return true;
       } finally {
         input.destroy();
         await closed;

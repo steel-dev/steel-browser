@@ -59,8 +59,6 @@ import {
   BaseLaunchError,
   BrowserProcessError,
   BrowserProcessState,
-  CleanupError,
-  CleanupType,
   ConfigurationError,
   FingerprintError,
   FingerprintStage,
@@ -955,18 +953,8 @@ export class CDPService extends EventEmitter {
         );
 
         this.logger.info("[CDPService] Cleaning up files before browser launch");
-        await executeCritical(
-          async () => {
-            await FileService.getInstance().cleanupFiles();
-            this.logger.info("[CDPService] Files cleaned successfully before launch");
-          },
-          (error) =>
-            new CleanupError(
-              error instanceof Error ? error.message : String(error),
-              CleanupType.PRE_LAUNCH_FILE_CLEANUP,
-              error,
-            ),
-        );
+        await FileService.getInstance().cleanupFiles();
+        abandon.signal.throwIfAborted();
 
         const { options, userAgent, userDataDir, fingerprint } = this.launchConfig;
         this.fingerprintData = fingerprint ?? null;

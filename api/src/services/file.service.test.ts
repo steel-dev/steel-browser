@@ -122,6 +122,7 @@ describe("FileService session archives", () => {
         ["empty/", ""],
         [".hidden", "hidden"],
         ["link", "nested/file.txt"],
+        ["steel-archive-skipped.json", '{"skippedEntries":1}'],
       ]),
     );
     const canonicalRoot = await fs.promises.realpath(root);
@@ -184,6 +185,7 @@ describe("FileService session archives", () => {
       const busy = await server.inject(url);
       expect(busy.statusCode).toBe(503);
       expect(busy.json().code).toBe("ARCHIVE_BUSY");
+      expect(busy.headers["retry-after"]).toBe("1");
       await vi.advanceTimersByTimeAsync(15_001);
       const results = await Promise.all(requests);
       for (const result of results) {
@@ -257,11 +259,7 @@ describe("FileService session archives", () => {
     const open = fs.promises.open;
     vi.spyOn(fs.promises, "open").mockImplementationOnce(async (...args) => {
       const handle = await open(...args);
-      const read = handle.createReadStream.bind(handle);
-      vi.spyOn(handle, "createReadStream").mockImplementationOnce((options) => {
-        fs.appendFileSync(file, " appended");
-        return read(options);
-      });
+      fs.appendFileSync(file, " appended");
       return handle;
     });
     const response = await server.inject(url);
@@ -287,15 +285,92 @@ describe("FileService session archives", () => {
     await fs.promises.writeFile(path.join(root, "input.txt"), "content");
     vi.spyOn(fs.promises, "open").mockRejectedValueOnce(new Error("cannot open file"));
     const logger = {
+      warn: vi.fn(),
       error: vi.fn(() => {
         throw new Error("log transport failed");
       }),
     };
     const archive = service.streamArchive(logger)!;
+    if ("code" in archive) throw new Error("Archive was not admitted");
     await expect(archive.ready).rejects.toThrow("File archive failed");
     await vi.waitFor(() => expect(logger.error).toHaveBeenCalledOnce());
     await service.cleanupFiles();
     expect((await server.inject(url)).statusCode).toBe(200);
+  });
+
+  it("counts disappearing files, directories and unsafe names in the ZIP", async () => {
+    const { root } = await setup();
+    for (const name of [
+      "keep.txt",
+      "vanished.txt",
+      "odd\\name.txt",
+      "steel-archive-skipped.json",
+    ]) {
+      await fs.promises.writeFile(path.join(root, name), "content");
+    }
+    await fs.promises.mkdir(path.join(root, "vanished-dir"));
+    const lstat = fs.promises.lstat;
+    vi.spyOn(fs.promises, "lstat").mockImplementation(async (file, ...options) => {
+      if (String(file).endsWith("/vanished.txt")) {
+        throw Object.assign(new Error(), { code: "ENOENT" });
+      }
+      return Reflect.apply(lstat, fs.promises, [file, ...options]);
+    });
+    const opendir = fs.promises.opendir;
+    vi.spyOn(fs.promises, "opendir").mockImplementation(async (dir, options) => {
+      if (String(dir).endsWith("/vanished-dir")) {
+        throw Object.assign(new Error(), { code: "ENOTDIR" });
+      }
+      return opendir(dir, options);
+    });
+
+    const result = await server.inject(url);
+    expect(result.statusCode).toBe(200);
+    expect(unzipFiles(result.rawPayload)).toEqual(
+      new Map([
+        ["keep.txt", "content"],
+        ["steel-archive-skipped.json", "content"],
+        ["steel-archive-skipped-1.json", '{"skippedEntries":3}'],
+      ]),
+    );
+  });
+
+  it("returns 500 when every candidate was skipped", async () => {
+    const { root } = await setup();
+    await fs.promises.writeFile(path.join(root, "gone.txt"), "content");
+    vi.spyOn(fs.promises, "open").mockRejectedValueOnce(
+      Object.assign(new Error(), { code: "ENOENT" }),
+    );
+    expect((await server.inject(url)).statusCode).toBe(500);
+  });
+
+  it("reports rate limits separately from busy responses", async () => {
+    await setup();
+    for (let index = 0; index < 12; index++) {
+      expect((await server.inject(url)).statusCode).toBe(200);
+    }
+    const response = await server.inject(url);
+    expect(response.statusCode).toBe(429);
+    expect(response.json().code).toBe("ARCHIVE_RATE_LIMIT");
+    expect(Number(response.headers["retry-after"])).toBeGreaterThan(0);
+  });
+
+  it("counts scan progress across the idle timeout", async () => {
+    const { root } = await setup();
+    await fs.promises.writeFile(path.join(root, "keep.txt"), "content");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.spyOn(fs.promises, "opendir").mockResolvedValueOnce({
+      async *[Symbol.asyncIterator]() {
+        for (let index = 0; index < 3; index++) {
+          await vi.advanceTimersByTimeAsync(8_000);
+          yield { name: "skipped\\name" };
+        }
+        yield { name: "keep.txt" };
+      },
+    } as fs.Dir);
+    const response = await server.inject(url);
+    expect(response.statusCode).toBe(200);
+    expect(unzipFiles(response.rawPayload).get("keep.txt")).toBe("content");
   });
 
   it("returns 500 on failed cleanup and allows cleanup to be retried", async () => {

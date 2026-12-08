@@ -153,9 +153,15 @@ async function routes(server: FastifyInstance) {
         operationId: "download_archive",
         summary: "Download archive",
         description:
-          "Stream a ZIP of the live session files, up to 50,000 entries and 20 GiB before compression.",
+          "Stream a ZIP of the live session files, up to 50,000 entries and 20 GiB before compression. If some entries are omitted, the ZIP includes a steel-archive-skipped manifest with the count. HEAD is unsupported.",
         tags: ["Files"],
-        response: { 413: archiveError, 500: archiveError, 503: archiveError },
+        response: {
+          404: { type: "object", properties: { message: { type: "string" } } },
+          413: archiveError,
+          429: archiveError,
+          500: archiveError,
+          503: archiveError,
+        },
       },
     },
     async (request: FastifyRequest<{ Params: { sessionId: string } }>, reply) =>
