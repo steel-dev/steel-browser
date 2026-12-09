@@ -209,6 +209,18 @@ describe("CDPService mobile device emulation", () => {
 });
 
 describe("CDPService desktop device emulation", () => {
+  test("leaves desktop window sizing to the native browser", async () => {
+    const service = serviceWith(desktopFingerprint);
+    Object.assign((service as any).launchConfig, {
+      skipFingerprintInjection: true,
+      browserEmulatesDevice: true,
+    });
+    const page = fakePage();
+    await (service as any).applyDeviceMetricsOverride(page.page);
+    expect(page.page.createCDPSession).not.toHaveBeenCalled();
+    expect(page.send).not.toHaveBeenCalled();
+  });
+
   test("still applies its overrides on a short-lived session", async () => {
     const service = serviceWith(desktopFingerprint);
     const { page, send, detach } = fakePage();

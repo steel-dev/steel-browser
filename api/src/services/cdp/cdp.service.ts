@@ -1832,6 +1832,8 @@ export class CDPService extends EventEmitter {
     }
 
     const isMobile = this.isMobileUserAgent(this.getUserAgent());
+    // Preserve each window's viewport when the browser supplies its metrics.
+    if (this.browserEmulatesDevice()) return;
     const { metrics, touch } = this.buildDeviceMetrics(screen, isMobile);
     const persist =
       this.launchConfig?.runtimeSettingsApplied ||
