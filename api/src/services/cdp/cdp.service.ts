@@ -1193,12 +1193,16 @@ export class CDPService extends EventEmitter {
         ];
 
         const dynamicArgs = [
-          this.launchConfig.dimensions ? "" : "--start-maximized",
+          this.browserEmulatesDevice() || this.launchConfig.dimensions
+            ? ""
+            : "--start-maximized",
           `--remote-debugging-address=${env.HOST}`,
           "--remote-debugging-port=9222",
-          `--window-size=${this.launchConfig.dimensions?.width ?? 1920},${
-            this.launchConfig.dimensions?.height ?? 1080
-          }`,
+          this.browserEmulatesDevice()
+            ? ""
+            : `--window-size=${this.launchConfig.dimensions?.width ?? 1920},${
+                this.launchConfig.dimensions?.height ?? 1080
+              }`,
           userAgent ? `--user-agent=${userAgent}` : "",
           this.launchConfig.options.proxyUrl
             ? `--proxy-server=${this.launchConfig.options.proxyUrl}`
@@ -1936,6 +1940,10 @@ export class CDPService extends EventEmitter {
       },
       touch: isMobile ? { enabled: true, maxTouchPoints } : null,
     };
+  }
+
+  private browserEmulatesDevice(): boolean {
+    return this.launchConfig?.browserEmulatesDevice === true;
   }
 
   private isFingerprintInjectionEnabled(): boolean {

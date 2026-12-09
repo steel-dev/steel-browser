@@ -60,6 +60,8 @@ export interface BrowserLauncherOptions {
   captureWorkerNetwork?: boolean;
   caCertificates?: string[];
   runtimeSettingsApplied?: boolean;
+  // The browser supplies its own device metrics and window sizing.
+  browserEmulatesDevice?: boolean;
 }
 
 export interface BrowserServerOptions {
