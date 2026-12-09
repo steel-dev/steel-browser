@@ -2744,6 +2744,17 @@ describe.skipIf(!chrome)("command engine", () => {
       expect(body.results[0]).toMatchObject({ ok: false, error: { code: "tab_not_found" } });
     });
 
+    test("opens a tab when navigate runs with none open", async () => {
+      await open("/basic");
+      await page.close();
+      const body = await run({ command: "navigate", url: `${base}/counter` });
+      expect(body.results[0], JSON.stringify(body)).toMatchObject({
+        ok: true,
+        effect: "applied",
+        url: `${base}/counter`,
+      });
+    });
+
     test("observes the tab it names when several are open", async () => {
       await open("/basic");
       await run({ command: "tab", action: "new", url: `${base}/counter` });

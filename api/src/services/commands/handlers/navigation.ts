@@ -15,6 +15,7 @@ import {
   sleep,
   tabFor,
   touch,
+  useTab,
   waitWithin,
   watchBlocking,
   type Context,
@@ -63,8 +64,14 @@ export async function navigate(
   ctx: Context,
   command: Extract<Command, { command: "navigate" }>,
 ): Promise<CommandResult> {
-  const tab = tabFor(ctx, command.tab, true);
   const url = checkUrl(command.url);
+  if (!command.tab && ctx.active.tabs.list().length === 0) {
+    touch(ctx);
+    const opened = await ctx.active.tabs.create();
+    useTab(ctx, opened.id);
+    return { ok: true, effect: "applied", ...(await goto(ctx, opened, url)) };
+  }
+  const tab = tabFor(ctx, command.tab, true);
   return { ok: true, effect: "applied", ...(await goto(ctx, tab, url)) };
 }
 
