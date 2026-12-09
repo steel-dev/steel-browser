@@ -18,6 +18,7 @@ import {
 } from "./actions.controller.js";
 import { ScrapeFormat } from "../../types/index.js";
 import { fetchPdf } from "../../utils/scrape/fetchPdf.js";
+import { safeGoto } from "../../utils/scrape/safeGoTo.js";
 
 vi.mock("../../utils/scrape/safeGoTo.js", () => ({
   safeGoto: vi.fn().mockResolvedValue({ response: null, isPdf: true, pdfResponse: null }),
@@ -427,5 +428,59 @@ describe("scrape PDF phase log", () => {
     expect(logged).not.toContain("docs.test");
     expect(logged).not.toContain("secret");
     expect(logged).not.toContain("proxy.test");
+  });
+});
+
+describe("scrape HTML status code", () => {
+  async function scrapeHtml(status: number | null) {
+    const response =
+      status === null
+        ? null
+        : {
+            status: () => status,
+            headers: () => ({ "content-type": "text/html" }),
+            url: () => "https://example.test/missing",
+          };
+    vi.mocked(safeGoto).mockResolvedValueOnce({
+      response: response as never,
+      isPdf: false,
+      pdfResponse: null,
+    });
+    const page = {
+      evaluate: vi
+        .fn()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({
+          html: "<html><body>Not found</body></html>",
+          links: [],
+          metadata: { title: "", statusCode: 200 },
+        }),
+    };
+    const browserService = {
+      isRunning: () => true,
+      getPrimaryPage: vi.fn().mockResolvedValue(page),
+      getLaunchConfig: () => undefined,
+      waitForPageSetup: vi.fn().mockResolvedValue(undefined),
+      refreshPrimaryPage: vi.fn().mockResolvedValue(undefined),
+    };
+    const reply = { code: vi.fn().mockReturnThis(), send: vi.fn() };
+
+    await handleScrape(
+      {} as never,
+      browserService as never,
+      { body: { url: "https://example.test/missing" } } as never,
+      reply as never,
+    );
+
+    expect(reply.code).not.toHaveBeenCalled();
+    return reply.send.mock.calls[0][0];
+  }
+
+  it("reports the status of the navigation response", async () => {
+    expect((await scrapeHtml(404)).metadata.statusCode).toBe(404);
+  });
+
+  it("falls back to 200 when there was no navigation", async () => {
+    expect((await scrapeHtml(null)).metadata.statusCode).toBe(200);
   });
 });
