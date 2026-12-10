@@ -90,6 +90,37 @@ const CreateSession = z.object({
   headless: z.boolean().optional().describe("Headless mode for the session"),
 });
 
+const NetworkUsageSchema = z
+  .object({
+    requestCount: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("Number of requests started in the session"),
+    responseCount: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("Number of responses received in the session"),
+    bytesSent: z.number().int().nonnegative().describe("Request body bytes sent by the session"),
+    bytesReceived: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("Encoded response bytes received by the session"),
+    downloadBytes: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("Bytes received by browser downloads in the session"),
+    failedRequests: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("Number of requests that failed in the session"),
+  })
+  .describe("Cumulative network usage for the session");
+
 const SessionDetails = z.object({
   id: z.string().uuid().describe("Unique identifier for the session"),
   createdAt: z.string().datetime().describe("Timestamp when the session started"),
@@ -121,6 +152,7 @@ const SessionDetails = z.object({
     .int()
     .nonnegative()
     .describe("Amount of data received through the proxy"),
+  networkUsage: NetworkUsageSchema,
   solveCaptcha: z.boolean().optional().describe("Indicates if captcha solving is enabled"),
   isSelenium: z.boolean().optional().describe("Indicates if Selenium is used in the session"),
   deviceConfig: deviceConfigSchema,
@@ -194,6 +226,7 @@ export type RecordedEvents = z.infer<typeof RecordedEvents>;
 export type CreateSessionBody = z.infer<typeof CreateSession>;
 export type CreateSessionRequest = FastifyRequest<{ Body: CreateSessionBody }>;
 export type SessionDetails = z.infer<typeof SessionDetails>;
+export type NetworkUsage = z.infer<typeof NetworkUsageSchema>;
 export type MultipleSessions = z.infer<typeof MultipleSessions>;
 
 export type SessionStreamQuery = z.infer<typeof SessionStreamQuery>;
@@ -204,6 +237,7 @@ export const browserSchemas = {
   SessionDetails,
   MultipleSessions,
   SessionContextSchema,
+  NetworkUsageSchema,
   RecordedEvents,
   ReleaseSession,
   SessionStreamQuery,

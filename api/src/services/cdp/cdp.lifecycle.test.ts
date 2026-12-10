@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { BrowserLauncherOptions, SessionReusePolicy } from "../../types/browser.js";
 import { getExtensionPaths } from "../../utils/extensions.js";
 import { CDPService } from "./cdp.service.js";
+import { createEmptyNetworkUsage, NetworkUsageTracker } from "./instrumentation/network-usage.js";
 import { LaunchTimeoutError, ResourceError } from "./errors/launch-errors.js";
 import { BasePlugin, ShutdownReason } from "./plugins/core/base-plugin.js";
 import { ProfileInUseError, releaseStaleProfileLock } from "./utils/profile-lock.js";
@@ -786,6 +787,37 @@ describe("CDPService downloads", () => {
       expect.objectContaining({ behavior: "allow", eventsEnabled: true }),
     );
     expect(session.detach).not.toHaveBeenCalled();
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+});
+
+describe("CDPService network usage", () => {
+  beforeEach(() => {
+    vi.mocked(puppeteer.launch).mockImplementation(async () => fakeBrowser());
+    vi.mocked(getExtensionPaths).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+  });
+
+  test("starts a fresh summary for each session", async () => {
+    const { service } = lifecycleFixture();
+    await service.launch();
+    const tracker = (service as unknown as { networkUsageTracker: NetworkUsageTracker })
+      .networkUsageTracker;
+    tracker.recordRequest({ postData: "hello" });
+    tracker.recordDownloadProgress("download-1", 64);
+
+    expect(service.getNetworkUsage()).toMatchObject({ bytesSent: 5, downloadBytes: 64 });
+
+    await service.startNewSession({
+      ...service.getLaunchConfig()!,
+      extra: { session: { id: "next-session" } },
+    });
+
+    expect(service.getNetworkUsage()).toEqual(createEmptyNetworkUsage());
     await service.shutdown(ShutdownReason.SESSION_END);
   });
 });
