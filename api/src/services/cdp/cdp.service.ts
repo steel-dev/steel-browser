@@ -86,6 +86,7 @@ import {
 } from "./instrumentation/browser-logger.js";
 import { executeBestEffort, executeCritical, executeOptional } from "./utils/error-handlers.js";
 import { ProfileInUseError, releaseStaleProfileLock } from "./utils/profile-lock.js";
+import "./utils/serialize-session-creation.js";
 import { collectSessionData, mergePageStorage, type PagesStorage } from "./utils/session-data.js";
 import { TimezoneFetcher } from "../timezone-fetcher.service.js";
 

@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyBaseLogger } from "fastify";
-import puppeteer, { type Browser } from "puppeteer-core";
+import puppeteer, { type Browser, type Page } from "puppeteer-core";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import type { BrowserLauncherOptions } from "../../types/browser.js";
 import { CDPService } from "./cdp.service.js";
@@ -160,6 +160,35 @@ describe("CDPService browser requests", () => {
     setup.resolve();
     await result;
     expect(tab.isClosed()).toBe(true);
+  });
+
+  test("keeps tracking the session page when its setup opens CDP sessions concurrently", async () => {
+    await start();
+    const preparePage = vi.fn(async (page: Page) => {
+      const session = await page.createCDPSession();
+      await session.send("Browser.getWindowForTarget");
+      await session.detach();
+    });
+    service!.setReusePolicy({ canReuse: () => true, prepare: async () => {}, preparePage });
+    const browser = await service!.startNewSession({
+      ...service!.getLaunchConfig()!,
+      fingerprint: {
+        fingerprint: {
+          screen: { width: 1280, height: 720, devicePixelRatio: 1 },
+          navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+        },
+        headers: {},
+      } as unknown as BrowserLauncherOptions["fingerprint"],
+    });
+    const page = await service!.getPrimaryPage();
+    const navigated = vi.fn();
+    browser.on("targetchanged", (target) => navigated(target.url()));
+
+    await page.goto(origin);
+
+    expect(preparePage).toHaveBeenCalledOnce();
+    expect(await browser.pages()).toContain(page);
+    await vi.waitFor(() => expect(navigated).toHaveBeenCalledWith(`${origin}/`));
   });
 
   test("blocks file:// navigations before the file loads", async () => {
