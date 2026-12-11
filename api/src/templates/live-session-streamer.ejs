@@ -519,6 +519,7 @@
           // Global flag for single page mode
           const singlePageMode = <%= singlePageMode %>;
           const interactive = <%= interactive %>;
+          const standaloneViewer = window.parent === window;
 
           // Tab and page management
           const tabBar = document.getElementById('tab-bar');
@@ -1127,7 +1128,28 @@
 
           // Add tab navigation and keyboard event listeners (global)
           if (interactive) {
+              const isStandalonePasteShortcut = (event) =>
+                  standaloneViewer && (event.ctrlKey || event.metaKey) &&
+                  !event.altKey && event.key.toLowerCase() === 'v';
+
+              if (standaloneViewer) {
+                  // Let the browser fire its native paste event to read the local clipboard.
+                  document.addEventListener('paste', (event) => {
+                      const target = event.target;
+                      if (!event.isTrusted || target?.isContentEditable ||
+                          target?.matches?.('input, textarea')) return;
+
+                      const ws = tabs[activeTabId]?.websocket;
+                      const text = event.clipboardData?.getData('text/plain');
+                      if (!text || ws?.readyState !== WebSocket.OPEN) return;
+
+                      event.preventDefault();
+                      ws.send(JSON.stringify({ type: 'insertText', pageId: activeTabId, text }));
+                  });
+              }
+
               document.addEventListener('keydown', (e) => {
+                  if (isStandalonePasteShortcut(e)) return;
                   // Skip if URL input is focused
                   if (urlText && document.activeElement === urlText){
                     console.log("URL input is focused, skipping keydown event");
@@ -1153,6 +1175,7 @@
               });
 
               document.addEventListener('keyup', (e) => {
+                  if (isStandalonePasteShortcut(e)) return;
                   // Skip if URL input is focused
                   if (urlText && document.activeElement === urlText) return;
                   if (!activeTabId || !tabs[activeTabId] || !tabs[activeTabId].websocket) return;
@@ -1620,7 +1643,7 @@
               const urlParams = new URLSearchParams(window.location.search);
               const clipboardBridgeEnabled = urlParams.get('clipboardBridge') === 'true';
 
-              if (!clipboardBridgeEnabled || !interactive) {
+              if (!clipboardBridgeEnabled || !interactive || standaloneViewer) {
                   return;
               }
 
