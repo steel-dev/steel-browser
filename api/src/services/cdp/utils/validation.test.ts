@@ -107,4 +107,15 @@ describe("isSimilarConfig", () => {
       expect(await isSimilarConfig(config, { ...config })).toBe(true);
     });
   });
+
+  describe("browserEmulatesDevice", () => {
+    it("treats undefined and false as similar", async () => {
+      expect(await isSimilarConfig(base, { ...base, browserEmulatesDevice: false })).toBe(true);
+    });
+
+    it("does not reuse a browser across a change in who emulates the device", async () => {
+      expect(await isSimilarConfig(base, { ...base, browserEmulatesDevice: true })).toBe(false);
+      expect(await isSimilarConfig({ ...base, browserEmulatesDevice: true }, base)).toBe(false);
+    });
+  });
 });

@@ -1839,10 +1839,9 @@ export class CDPService extends EventEmitter {
     }
 
     const isMobile = this.isMobileUserAgent(this.getUserAgent());
+    if (isMobile && this.browserEmulatesDevice()) return;
     const { metrics, touch } = this.buildDeviceMetrics(screen, isMobile);
-    const persist =
-      this.launchConfig?.runtimeSettingsApplied ||
-      (isMobile && this.isFingerprintInjectionEnabled());
+    const persist = this.launchConfig?.runtimeSettingsApplied || isMobile;
     await this.withEmulationSession(page, persist, async (session) => {
       await session.send("Page.setDeviceMetricsOverride", metrics);
       if (touch) {
@@ -1857,13 +1856,13 @@ export class CDPService extends EventEmitter {
     if (!fingerprintData || !session) return;
     const { screen, navigator } = fingerprintData.fingerprint;
     if (!screen || !this.isMobileUserAgent(navigator.userAgent)) return;
-    if (!this.isFingerprintInjectionEnabled()) return;
+    if (this.browserEmulatesDevice()) return;
 
     const { metrics, touch } = this.buildDeviceMetrics(screen, true);
     const sent = [
       session.send("Page.setDeviceMetricsOverride", metrics),
       ...(touch ? [session.send("Emulation.setTouchEmulationEnabled", touch)] : []),
-      ...(navigator.userAgentData
+      ...(this.isFingerprintInjectionEnabled() && navigator.userAgentData
         ? [
             session.send(
               "Emulation.setUserAgentOverride",
@@ -1942,11 +1941,15 @@ export class CDPService extends EventEmitter {
         screenOrientation:
           screen.height > screen.width
             ? { angle: 0, type: "portraitPrimary" }
-            : { angle: 90, type: "landscapePrimary" },
+            : { angle: isMobile ? 90 : 0, type: "landscapePrimary" },
         deviceScaleFactor: screen.devicePixelRatio,
       },
       touch: isMobile ? { enabled: true, maxTouchPoints } : null,
     };
+  }
+
+  public browserEmulatesDevice(): boolean {
+    return this.launchConfig?.browserEmulatesDevice === true;
   }
 
   private isFingerprintInjectionEnabled(): boolean {

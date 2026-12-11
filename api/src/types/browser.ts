@@ -54,6 +54,8 @@ export interface BrowserLauncherOptions {
   extra?: BrowserLaunchExtra;
   credentials?: CredentialsOptions;
   skipFingerprintInjection?: boolean;
+  // The browser emulates the persona's phone itself, so a mobile screen is left alone.
+  browserEmulatesDevice?: boolean;
   deviceConfig?: { device: "desktop" | "mobile" };
   fullscreen?: boolean;
   dangerouslyLogRequestDetails?: boolean;

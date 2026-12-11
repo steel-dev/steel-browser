@@ -180,6 +180,7 @@ export async function isSimilarConfig(
     currentUserAgent === nextUserAgent &&
     currentUserDataDir === nextUserDataDir &&
     currentSkipFingerprint === nextSkipFingerprint &&
+    Boolean(current.browserEmulatesDevice) === Boolean(next.browserEmulatesDevice) &&
     currentWidth === nextWidth &&
     currentHeight === nextHeight &&
     currentBlockAds === nextBlockAds &&
