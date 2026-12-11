@@ -348,6 +348,30 @@ describe("CDPService lifecycle hook ownership", () => {
     }
   });
 
+  test("keeps automation default flags when explicitly passed in launch args unless filtered", async () => {
+    const launched = () => vi.mocked(puppeteer.launch).mock.lastCall![0]!;
+    const filter = env.FILTER_CHROME_ARGS;
+    env.FILTER_CHROME_ARGS = ["--disable-renderer-backgrounding"];
+    try {
+      const { service } = lifecycleFixture();
+      await service.launch({
+        options: {
+          args: ["--disable-popup-blocking", "--disable-renderer-backgrounding"],
+        },
+      });
+      expect(launched().args).toContain("--disable-popup-blocking");
+      expect(launched().args).not.toContain("--disable-renderer-backgrounding");
+      expect(launched().ignoreDefaultArgs).not.toContain("--disable-popup-blocking");
+      expect(launched().ignoreDefaultArgs).toContain("--disable-renderer-backgrounding");
+      expect(launched().ignoreDefaultArgs).toEqual(
+        AUTOMATION_DEFAULT_ARGS.filter((arg) => arg !== "--disable-popup-blocking"),
+      );
+      await service.shutdown(ShutdownReason.SESSION_END);
+    } finally {
+      env.FILTER_CHROME_ARGS = filter;
+    }
+  });
+
   test("keeps pool fingerprint headers off sessions that skip fingerprint injection", async () => {
     const { service } = lifecycleFixture();
     service.setReusePolicy(

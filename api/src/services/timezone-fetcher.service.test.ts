@@ -104,4 +104,13 @@ describe("TimezoneFetcher", () => {
     expect(await new TimezoneFetcher(logger).getTimezone(proxy, "UTC")).toBe("UTC");
     expect(get).toHaveBeenCalledTimes(2);
   });
+
+  it("uses an integer slice timeout when the deadline is odd", async () => {
+    get.mockResolvedValue({ data: { timezone: "America/Chicago" } });
+
+    const result = await new TimezoneFetcher(logger).resolveTimezone(proxy, "UTC", 51);
+
+    expect(result).toEqual({ timezone: "America/Chicago", fellBack: false });
+    expect(get.mock.calls[0][1]).toMatchObject({ timeout: 25 });
+  });
 });

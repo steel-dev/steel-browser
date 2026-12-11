@@ -187,7 +187,7 @@ export class CDPService extends EventEmitter {
       options: {
         headless: env.CHROME_HEADLESS,
         args: [],
-        ignoreDefaultArgs: ["--enable-automation"],
+        ignoreDefaultArgs: [...AUTOMATION_DEFAULT_ARGS],
       },
       blockAds: true,
       extensions: [],
@@ -1232,11 +1232,11 @@ export class CDPService extends EventEmitter {
           defaultViewport: null,
           args: launchArgs,
           executablePath: this.chromeExecPath,
-          ignoreDefaultArgs: [
-            ...AUTOMATION_DEFAULT_ARGS,
+          ignoreDefaultArgs: uniq([
+            ...AUTOMATION_DEFAULT_ARGS.filter((arg) => !launchArgs.includes(arg)),
             ...env.FILTER_CHROME_ARGS,
             ...(runtimeExtensions ? ["--disable-extensions"] : []),
-          ],
+          ]),
           timeout: LAUNCH_TIMEOUT_MS,
           env: {
             HOME: os.userInfo().homedir,

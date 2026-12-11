@@ -8,12 +8,12 @@ import { TargetInstrumentationManager } from "./target-manager.js";
 
 describe("TargetInstrumentationManager", () => {
   it("instruments a page on Puppeteer's own session instead of opening another", async () => {
+    const send = vi.fn<(...args: any[]) => Promise<any>>().mockResolvedValue({});
     const session = new EventEmitter() as EventEmitter & {
-      send: ReturnType<typeof vi.fn>;
+      send: typeof send;
       detach: ReturnType<typeof vi.fn>;
       id: () => string;
     };
-    const send = vi.fn().mockResolvedValue({});
     session.send = send;
     session.detach = vi.fn().mockResolvedValue(undefined);
     session.id = () => "puppeteer-page-session";
@@ -40,9 +40,11 @@ describe("TargetInstrumentationManager", () => {
     } as any);
 
     await manager.attach(target, TargetType.PAGE);
+    await session.send("Page.reload");
     manager.detach("page-target");
 
     expect(target.createCDPSession).not.toHaveBeenCalled();
+    expect(session.send).toBe(send);
     expect(send).not.toHaveBeenCalledWith("Runtime.enable");
     expect(send).not.toHaveBeenCalledWith("Network.enable");
     expect(send).toHaveBeenCalledWith("Runtime.addBinding", expect.anything());
@@ -164,6 +166,10 @@ describe("TargetInstrumentationManager", () => {
       }),
     );
     expect(send.mock.calls[0]?.[0]).toBe("Network.enable");
+    expect(session.send).toBe(send);
+    expect(logger.record).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: BrowserEventType.CDPCommand }),
+    );
   });
 
   it("queues network capture before a target-session hook resolves", async () => {

@@ -115,7 +115,8 @@ export class TimezoneFetcher {
     for (let attempt = 1; attempt <= attempts && !result.timezone; attempt++) {
       const left = deadline - Date.now();
       if (left <= 0) break;
-      const slice = attempt < attempts ? Math.min(left, timeoutMs / attempts) : left;
+      const slice =
+        attempt < attempts ? Math.min(left, Math.max(1, Math.floor(timeoutMs / attempts))) : left;
       result = await this.fetchTimezoneOnce(proxyUrl, slice);
     }
     return result;

@@ -134,7 +134,7 @@ export class TargetInstrumentationManager {
 
         if (isExtensionTarget) {
           await this.enableDomainsForTarget(session, type, isExtensionTarget, isDedicatedWorker);
-          attachCDPEvents(session, this.logger);
+          attachCDPEvents(session, this.logger, { traceCommands: !existingSession });
           await attachExtensionEvents(target, this.logger, INTERNAL_EXTENSIONS, this.appLogger);
         } else if (isDedicatedWorker) {
           const targetSessionPromise = this.onTargetSession?.({
@@ -146,7 +146,7 @@ export class TargetInstrumentationManager {
           });
 
           if (existingSession) {
-            attachCDPEvents(session, this.logger);
+            attachCDPEvents(session, this.logger, { traceCommands: false });
             attachWorkerEvents(target, session, this.logger, type, this.workerEventsOptions());
 
             // Queue network capture before yielding. Puppeteer's target
