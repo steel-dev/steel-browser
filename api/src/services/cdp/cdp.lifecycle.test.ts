@@ -132,6 +132,32 @@ describe("CDPService lifecycle hook ownership", () => {
     vi.clearAllMocks();
   });
 
+  test.each([false, true])(
+    "leaves global window sizing to a native browser: %s",
+    async (native) => {
+      const { service } = lifecycleFixture();
+      const config = sessionConfig("window-sizing", "window-sizing");
+      config.browserEmulatesDevice = native;
+      await service.launch(config);
+      const args = vi.mocked(puppeteer.launch).mock.calls.at(-1)![0]!.args ?? [];
+      expect(args.some((arg) => arg.startsWith("--window-size="))).toBe(!native);
+      expect(args.includes("--start-maximized")).toBe(!native);
+      await service.shutdown(ShutdownReason.SESSION_END);
+    },
+  );
+
+  test("omits --window-size for a native browser even when dimensions are set", async () => {
+    const { service } = lifecycleFixture();
+    const config = sessionConfig("window-sizing-dims", "window-sizing-dims");
+    config.browserEmulatesDevice = true;
+    config.dimensions = { width: 1280, height: 720 };
+    await service.launch(config);
+    const args = vi.mocked(puppeteer.launch).mock.calls.at(-1)![0]!.args ?? [];
+    expect(args.some((arg) => arg.startsWith("--window-size="))).toBe(false);
+    expect(args.includes("--start-maximized")).toBe(false);
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
   test("fails the launch without restarting Chrome or running cleanup hooks when the policy refuses", async () => {
     const { service, events } = lifecycleFixture();
     const prepare = vi.fn();

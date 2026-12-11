@@ -77,6 +77,33 @@ describe("isSimilarConfig", () => {
     },
   );
 
+  describe("browserEmulatesDevice", () => {
+    it("treats undefined and false as similar", async () => {
+      expect(await isSimilarConfig(base, { ...base, browserEmulatesDevice: false })).toBe(true);
+      expect(await isSimilarConfig({ ...base, browserEmulatesDevice: false }, base)).toBe(true);
+    });
+
+    it("treats both true as similar", async () => {
+      expect(
+        await isSimilarConfig(
+          { ...base, browserEmulatesDevice: true },
+          { ...base, browserEmulatesDevice: true },
+        ),
+      ).toBe(true);
+    });
+
+    it("treats mismatching browserEmulatesDevice as not similar", async () => {
+      expect(await isSimilarConfig(base, { ...base, browserEmulatesDevice: true })).toBe(false);
+      expect(await isSimilarConfig({ ...base, browserEmulatesDevice: true }, base)).toBe(false);
+      expect(
+        await isSimilarConfig(
+          { ...base, browserEmulatesDevice: false },
+          { ...base, browserEmulatesDevice: true },
+        ),
+      ).toBe(false);
+    });
+  });
+
   describe("existing fields are unaffected", () => {
     it("headless mismatch is not similar", async () => {
       const headless: BrowserLauncherOptions = { options: { headless: true } };
