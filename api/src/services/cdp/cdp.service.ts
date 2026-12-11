@@ -1846,7 +1846,7 @@ export class CDPService extends EventEmitter {
     const sent = [
       session.send("Page.setDeviceMetricsOverride", metrics),
       ...(touch ? [session.send("Emulation.setTouchEmulationEnabled", touch)] : []),
-      ...(navigator.userAgentData
+      ...(this.isFingerprintInjectionEnabled() && navigator.userAgentData
         ? [
             session.send(
               "Emulation.setUserAgentOverride",
@@ -1936,7 +1936,7 @@ export class CDPService extends EventEmitter {
     return this.launchConfig?.browserEmulatesDevice === true;
   }
 
-  public isFingerprintInjectionEnabled(): boolean {
+  private isFingerprintInjectionEnabled(): boolean {
     return !env.SKIP_FINGERPRINT_INJECTION && !this.launchConfig?.skipFingerprintInjection;
   }
 

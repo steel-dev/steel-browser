@@ -221,6 +221,7 @@ describe("CDPService mobile device emulation", () => {
       "Page.setDeviceMetricsOverride",
       expect.objectContaining({ mobile: true }),
     );
+    expect(send).not.toHaveBeenCalledWith("Emulation.setUserAgentOverride", expect.anything());
 
     const page = fakePage();
     await (service as any).applyDeviceMetricsOverride(page.page);
@@ -228,6 +229,7 @@ describe("CDPService mobile device emulation", () => {
       enabled: true,
       maxTouchPoints: 10,
     });
+    expect(page.detach).not.toHaveBeenCalled();
   });
 });
 
@@ -244,7 +246,12 @@ describe("CDPService desktop device emulation", () => {
     expect(page.setUserAgent).toHaveBeenCalledWith(DESKTOP_UA);
     expect(send).toHaveBeenCalledWith(
       "Page.setDeviceMetricsOverride",
-      expect.objectContaining({ width: 1920, height: 1080, mobile: false }),
+      expect.objectContaining({
+        width: 1920,
+        height: 1080,
+        mobile: false,
+        screenOrientation: { angle: 0, type: "landscapePrimary" },
+      }),
     );
     expect(send).not.toHaveBeenCalledWith("Emulation.setTouchEmulationEnabled", expect.anything());
     expect(send).toHaveBeenCalledWith(
