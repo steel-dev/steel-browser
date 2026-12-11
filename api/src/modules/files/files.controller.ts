@@ -206,7 +206,7 @@ export class FilesController {
         .header("Content-Type", mime.lookup(request.params["*"]) || "application/octet-stream")
         .header("Content-Length", size)
         .header("Content-Disposition", attachmentContentDisposition(name))
-        .header("Last-Modified", lastModified.toISOString());
+        .header("Last-Modified", lastModified.toUTCString());
 
       return reply.send(stream);
     } catch (e: unknown) {
@@ -228,7 +228,7 @@ export class FilesController {
 
     reply
       .header("Content-Length", size)
-      .header("Last-Modified", lastModified.toISOString())
+      .header("Last-Modified", lastModified.toUTCString())
       .header("Content-Type", mime.lookup(request.params["*"]) || "application/octet-stream")
       .header("Content-Disposition", attachmentContentDisposition(name));
 
