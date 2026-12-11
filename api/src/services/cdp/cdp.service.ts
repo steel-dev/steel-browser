@@ -59,8 +59,6 @@ import {
   BaseLaunchError,
   BrowserProcessError,
   BrowserProcessState,
-  CleanupError,
-  CleanupType,
   ConfigurationError,
   FingerprintError,
   FingerprintStage,
@@ -898,6 +896,11 @@ export class CDPService extends EventEmitter {
           }
           abandon.signal.throwIfAborted();
 
+          if (config && current !== config) {
+            await FileService.getInstance().cleanupFiles();
+            abandon.signal.throwIfAborted();
+          }
+
           // Session context injection - should throw error if it fails
           if (this.launchConfig?.sessionContext) {
             this.logger.debug(
@@ -963,21 +966,9 @@ export class CDPService extends EventEmitter {
           (error) => categorizeError(error, "configuration validation"),
         );
 
-        // File cleanup - non-critical, log errors but continue
         this.logger.info("[CDPService] Cleaning up files before browser launch");
-        await executeOptional(
-          this.logger,
-          async () => {
-            await FileService.getInstance().cleanupFiles();
-            this.logger.info("[CDPService] Files cleaned successfully before launch");
-          },
-          (error) =>
-            new CleanupError(
-              error instanceof Error ? error.message : String(error),
-              CleanupType.PRE_LAUNCH_FILE_CLEANUP,
-              error,
-            ),
-        );
+        await FileService.getInstance().cleanupFiles();
+        abandon.signal.throwIfAborted();
 
         const { options, userAgent, userDataDir, fingerprint } = this.launchConfig;
         this.fingerprintData = fingerprint ?? null;
