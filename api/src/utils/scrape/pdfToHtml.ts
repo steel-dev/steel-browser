@@ -5,12 +5,13 @@ function parsePdfDate(pdfDate?: string | null): string | null {
   if (!pdfDate) return null;
   // PDF date format: D:YYYYMMDDHHmmSSOHH'mm'
   // Example: D:20240102153045-08'00'
+  // The offset minutes are optional, and some writers (e.g. macOS) follow Z with 00'00'.
   const m = pdfDate.match(
-    /^D:(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?([Zz]|([+\-])(\d{2})'?(\d{2})'?)?$/,
+    /^D:(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?(?:[Zz](?:\d{2}'?(?:\d{2}'?)?)?|([+\-])(\d{2})'?(?:(\d{2})'?)?)?$/,
   );
   if (!m) return null;
 
-  const [_, y, mo = "01", d = "01", h = "00", mi = "00", s = "00", z, sign, tzH, tzM] = m;
+  const [_, y, mo = "01", d = "01", h = "00", mi = "00", s = "00", sign, tzH, tzM = "00"] = m;
   const yyyy = y;
   const MM = mo.padStart(2, "0");
   const dd = d.padStart(2, "0");
@@ -19,7 +20,7 @@ function parsePdfDate(pdfDate?: string | null): string | null {
   const SS = s.padStart(2, "0");
 
   let offset = "Z";
-  if (z && z.toUpperCase() !== "Z" && tzH && tzM) {
+  if (sign && tzH) {
     offset = `${sign}${tzH}:${tzM}`;
   }
   // Build ISO string
