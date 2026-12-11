@@ -1193,9 +1193,7 @@ export class CDPService extends EventEmitter {
         ];
 
         const dynamicArgs = [
-          this.browserEmulatesDevice() || this.launchConfig.dimensions
-            ? ""
-            : "--start-maximized",
+          this.browserEmulatesDevice() || this.launchConfig.dimensions ? "" : "--start-maximized",
           `--remote-debugging-address=${env.HOST}`,
           "--remote-debugging-port=9222",
           this.browserEmulatesDevice()
@@ -1823,6 +1821,9 @@ export class CDPService extends EventEmitter {
 
   @traceable
   private async applyDeviceMetricsOverride(page: Page): Promise<void> {
+    // Preserve each window's viewport when the browser supplies its metrics.
+    if (this.browserEmulatesDevice()) return;
+
     const screen = this.fingerprintData?.fingerprint?.screen;
     if (!screen) {
       this.logger.warn(
@@ -1832,8 +1833,6 @@ export class CDPService extends EventEmitter {
     }
 
     const isMobile = this.isMobileUserAgent(this.getUserAgent());
-    // Preserve each window's viewport when the browser supplies its metrics.
-    if (this.browserEmulatesDevice()) return;
     const { metrics, touch } = this.buildDeviceMetrics(screen, isMobile);
     const persist =
       this.launchConfig?.runtimeSettingsApplied ||
@@ -1847,6 +1846,7 @@ export class CDPService extends EventEmitter {
   }
 
   private queueMobileEmulation(target: Target): void {
+    if (this.browserEmulatesDevice()) return;
     const fingerprintData = this.fingerprintData;
     const session = (target as any)._session?.() as CDPSession | undefined;
     if (!fingerprintData || !session) return;
