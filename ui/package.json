@@ -4,8 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1",
-    "dev:lan": "vite --host 0.0.0.0",
+    "dev": "node ../scripts/check-dev-node.cjs && vite --host 127.0.0.1",
+    "dev:lan": "node ../scripts/check-dev-node.cjs && vite --host 0.0.0.0",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "typecheck": "tsc",

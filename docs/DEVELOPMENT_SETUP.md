@@ -494,16 +494,14 @@ export DEBUG_CHROME_PROCESS=true
 
 #### 1. Node.js Version Mismatch
 
+If `npm run dev` reports an unsupported Node.js version, check which installation the current terminal is using. On older checkouts, the same problem can surface as `ReferenceError: File is not defined` or a missing `styleText` export from `node:util`.
+
 ```bash
-# Check current version
 node --version
-
-# Switch to correct version
-nvm use 22
-
-# Set as default
-nvm alias default 22
+node -p process.execPath
 ```
+
+Switch to a version that matches [the project's Node.js range](../package.json). If you use nvm on Linux or macOS, `nvm install 22` and `nvm use 22` select a recent Node.js 22 release. If you installed dependencies under the old runtime, run `npm ci` with the supported version before retrying `npm run dev`.
 
 #### 2. Permission Issues (Linux/macOS)
 

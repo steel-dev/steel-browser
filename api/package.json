@@ -44,7 +44,7 @@
     "copy:templates": "mkdir -p build/templates && cp -r src/templates/* build/templates/",
     "copy:fingerprint": "cp src/scripts/fingerprint.js build/scripts/fingerprint.js",
     "prepare:recorder": "cd extensions/recorder && npm install && npm run build",
-    "dev": "npm run prepare:recorder && tsx watch src/index.ts",
+    "dev": "node ../scripts/check-dev-node.cjs && npm run prepare:recorder && tsx watch src/index.ts",
     "test": "vitest run",
     "test:heavy": "SCRAPE_EVAL_HEAVY=1 vitest run",
     "eval:report": "tsx src/utils/scrape/__tests__/eval/runEval.ts",
