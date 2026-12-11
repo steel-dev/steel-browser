@@ -19,11 +19,22 @@ jobs:
 
       - name: Build the latest Steel Browser image
         run: |
-          docker build -t steel-browser -f ./Dockerfile .
+          docker build --load -t steel-browser -f ./Dockerfile .
+
+      - name: Smoke test Chromium in the Steel Browser image
+        run: |
+          docker run --rm --entrypoint sh steel-browser -c \
+            "chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --dump-dom about:blank | grep -q '<html'"
 
       - name: Build the latest Steel Browser API image
         run: |
-          docker build -t steel-browser-api -f ./api/Dockerfile .
+          docker build --load -t steel-browser-api -f ./api/Dockerfile .
+
+      - name: Smoke test Chromium in the Steel Browser API image
+        run: |
+          docker run --rm --entrypoint sh steel-browser-api -c \
+            "chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --dump-dom about:blank | grep -q '<html'"
+
       - name: Build the latest Steel Browser UI image
         run: |
           docker build -t steel-browser-ui -f ./ui/Dockerfile .
