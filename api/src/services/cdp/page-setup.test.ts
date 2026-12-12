@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CDPService } from "./cdp.service.js";
 
 const prototype = CDPService.prototype as unknown as {
+  handleNewTarget(this: unknown, target: unknown): Promise<void>;
   setUpTarget(this: unknown, target: unknown): Promise<void>;
   waitForPageSetup(this: unknown, page: unknown): Promise<void>;
   getTargetId(this: unknown, page: unknown): string;
@@ -26,6 +27,32 @@ function targetWithPage(targetId: string) {
 }
 
 describe("CDPService page setup", () => {
+  it("starts Fetch before instrumentation finishes and rejects a page without its filter", async () => {
+    const { target, page } = targetWithPage("checkpoint");
+    const close = vi.fn().mockResolvedValue(undefined);
+    Object.assign(page, { isClosed: () => false, on: vi.fn(), url: () => "about:blank", close });
+    Object.assign(target, { type: () => "page", url: () => "about:blank", page: async () => page });
+    let attached!: () => void;
+    const attaching = new Promise<void>((resolve) => {
+      attached = resolve;
+    });
+    const state = {
+      launchConfig: { runtimeSettingsApplied: true, options: {} },
+      queueMobileEmulation: vi.fn(),
+      targetInstrumentationManager: { attach: () => attaching },
+      installRequestFilter: vi.fn().mockRejectedValue(new Error("Fetch.enable failed")),
+      pluginManager: { onPageCreated: vi.fn() },
+      applySessionSettings: vi.fn(),
+      logger: { info: vi.fn() },
+    };
+    const setup = prototype.handleNewTarget.call(state, target);
+    expect(state.installRequestFilter).toHaveBeenCalledWith(target);
+    attached();
+    await expect(setup).rejects.toThrow("Fetch.enable failed");
+    expect(close).toHaveBeenCalledOnce();
+    expect(state.installRequestFilter).toHaveBeenCalledOnce();
+  });
+
   it("lets a caller wait until a new page has been set up", async () => {
     let finish: () => void = () => {};
     const state = serviceState(
