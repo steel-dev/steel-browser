@@ -475,7 +475,16 @@ export class CDPService extends EventEmitter {
     }
 
     try {
-      await this.targetInstrumentationManager.attach(target, target.type() as TargetType);
+      // A plain checkpoint replaces its GPU process. Overlap logging with that
+      // startup; on emulated devices it competes with page initialization.
+      await this.targetInstrumentationManager.attach(
+        target,
+        target.type() as TargetType,
+        !!filter &&
+          !!this.launchConfig &&
+          "browserEmulatesDevice" in this.launchConfig &&
+          this.launchConfig.browserEmulatesDevice === false,
+      );
     } catch (error) {
       if (isTargetClosedError(error)) {
         this.logger.debug(
