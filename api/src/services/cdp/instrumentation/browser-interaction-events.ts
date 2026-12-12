@@ -17,6 +17,7 @@ export async function attachBrowserInteractionEvents(
   logger: BrowserLogger,
   targetType: TargetType,
   pageId: string,
+  installation?: Promise<void>,
 ): Promise<void> {
   const emitNavigate = (url: string) => {
     logger.record({
@@ -66,6 +67,10 @@ export async function attachBrowserInteractionEvents(
     });
   });
 
+  await (installation ?? installBrowserInteractionScript(session));
+}
+
+export async function installBrowserInteractionScript(session: CDPSession): Promise<void> {
   try {
     await session.send("Runtime.addBinding" as any, {
       name: BROWSER_INTERACTION_BINDING,
