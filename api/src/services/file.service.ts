@@ -19,6 +19,7 @@ const ARCHIVE_CONCURRENCY = 3;
 const ARCHIVE_REQUESTS_PER_MINUTE = 12;
 const ARCHIVE_ENTRY_LIMIT = 50_000;
 const ARCHIVE_BYTE_LIMIT = 20 * 1024 ** 3;
+const DOWNLOAD_SUFFIX = ".crdownload";
 
 type ArchiveEntry = {
   metadata: archiver.EntryData;
@@ -60,6 +61,9 @@ export class FileService {
   private baseFilesPath: string;
   private static instance: FileService | null = null;
   private activeUploads = new Map<AbortController, Promise<File & { path: string }>>();
+  // A caller may deliberately upload a file with Chromium's temporary suffix.
+  // Only exempt that upload, not a future download that reuses its name.
+  private completedSuffixUploads = new Map<string, Pick<fs.Stats, "dev" | "ino" | "ctimeMs">>();
   private activeArchives = new Map<Transform, Promise<void>>();
   private archiveStarts: number[] = [];
   private filesCleanup: Promise<void> | undefined;
@@ -130,9 +134,14 @@ export class FileService {
     const parentDir = path.dirname(safeFilePath);
     await fs.promises.mkdir(parentDir, { recursive: true });
 
+    this.completedSuffixUploads.delete(safeFilePath);
     try {
       await fs.promises.writeFile(safeFilePath, stream, { signal });
       const stats = await fs.promises.stat(safeFilePath);
+      if (safeFilePath.endsWith(DOWNLOAD_SUFFIX)) {
+        const { dev, ino, ctimeMs } = stats;
+        this.completedSuffixUploads.set(safeFilePath, { dev, ino, ctimeMs });
+      }
       const file: File = {
         size: stats.size,
         lastModified: stats.mtime,
@@ -277,6 +286,7 @@ export class FileService {
         return;
       }
       await fs.promises.unlink(safeFilePath);
+      this.completedSuffixUploads.delete(safeFilePath);
       console.log(`[FileService] File deleted: ${safeFilePath}`);
     } catch (unlinkError) {
       console.error(`Error unlinking file ${safeFilePath}:`, unlinkError);
@@ -297,6 +307,7 @@ export class FileService {
     for (const stream of this.activeArchives.keys()) stream.destroy();
     for (const upload of this.activeUploads.keys()) upload.abort();
     await Promise.allSettled([...this.activeArchives.values(), ...this.activeUploads.values()]);
+    this.completedSuffixUploads.clear();
 
     try {
       await fs.promises.mkdir(this.baseFilesPath, { recursive: true });
@@ -504,6 +515,18 @@ export class FileService {
       const entryMetadata = { name, date: stats.mtime, mode: stats.mode };
 
       if (stats.isFile()) {
+        // A download is not an archive candidate until Chromium renames it.
+        if (name.endsWith(DOWNLOAD_SUFFIX)) {
+          const upload = this.completedSuffixUploads.get(resolve(this.baseFilesPath, name));
+          if (
+            !upload ||
+            upload.dev !== stats.dev ||
+            upload.ino !== stats.ino ||
+            upload.ctimeMs !== stats.ctimeMs
+          ) {
+            continue;
+          }
+        }
         scan.bytes += stats.size;
         if (scan.bytes > ARCHIVE_BYTE_LIMIT) throw archiveError("ARCHIVE_BYTE_LIMIT");
         const { size, dev, ino } = stats;
