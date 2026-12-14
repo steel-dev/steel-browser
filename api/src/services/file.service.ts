@@ -61,8 +61,6 @@ export class FileService {
   private baseFilesPath: string;
   private static instance: FileService | null = null;
   private activeUploads = new Map<AbortController, Promise<File & { path: string }>>();
-  // A caller may deliberately upload a file with Chromium's temporary suffix.
-  // Only exempt that upload, not a future download that reuses its name.
   private completedSuffixUploads = new Map<string, Pick<fs.Stats, "dev" | "ino" | "ctimeMs">>();
   private activeArchives = new Map<Transform, Promise<void>>();
   private archiveStarts: number[] = [];
@@ -475,6 +473,13 @@ export class FileService {
     }
   }
 
+  private isPendingDownload(name: string, stats: fs.Stats): boolean {
+    if (!name.endsWith(DOWNLOAD_SUFFIX)) return false;
+    const upload = this.completedSuffixUploads.get(resolve(this.baseFilesPath, name));
+    const { dev, ino, ctimeMs } = stats;
+    return !upload || upload.dev !== dev || upload.ino !== ino || upload.ctimeMs !== ctimeMs;
+  }
+
   private async inspectArchiveDirectory(
     root: string,
     directory: string,
@@ -515,18 +520,7 @@ export class FileService {
       const entryMetadata = { name, date: stats.mtime, mode: stats.mode };
 
       if (stats.isFile()) {
-        // A download is not an archive candidate until Chromium renames it.
-        if (name.endsWith(DOWNLOAD_SUFFIX)) {
-          const upload = this.completedSuffixUploads.get(resolve(this.baseFilesPath, name));
-          if (
-            !upload ||
-            upload.dev !== stats.dev ||
-            upload.ino !== stats.ino ||
-            upload.ctimeMs !== stats.ctimeMs
-          ) {
-            continue;
-          }
-        }
+        if (this.isPendingDownload(name, stats)) continue;
         scan.bytes += stats.size;
         if (scan.bytes > ARCHIVE_BYTE_LIMIT) throw archiveError("ARCHIVE_BYTE_LIMIT");
         const { size, dev, ino } = stats;

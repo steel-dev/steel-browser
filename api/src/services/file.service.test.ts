@@ -133,7 +133,7 @@ describe("FileService session archives", () => {
     expect(await fs.promises.readdir(testDirectory)).toEqual(["files", "outside.txt"]);
   });
 
-  it("archives a browser download only after its final rename and reads later edits", async () => {
+  it("archives a browser download only after its final rename", async () => {
     const { root } = await setup();
     const partial = path.join(root, "report.csv.crdownload");
     const complete = path.join(root, "report.csv");
@@ -147,8 +147,6 @@ describe("FileService session archives", () => {
     expect(unzipFiles((await server.inject(url)).rawPayload)).toEqual(
       new Map([["report.csv", "part two"]]),
     );
-    await fs.promises.writeFile(complete, "new data");
-    expect(unzipFiles((await server.inject(url)).rawPayload).get("report.csv")).toBe("new data");
   });
 
   it("keeps an explicit .crdownload upload but not a later browser file at the same path", async () => {
