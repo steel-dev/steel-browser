@@ -7,6 +7,40 @@ import { BrowserEventType } from "../../../types/index.js";
 import { TargetInstrumentationManager } from "./target-manager.js";
 
 describe("TargetInstrumentationManager", () => {
+  it("installs interaction logging once while the checkpoint page is still opening", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const session = Object.assign(new EventEmitter(), { send, id: () => "early" });
+    let ready!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const target = {
+      _targetId: "blank",
+      _session: () => session,
+      url: () => "about:blank",
+      page: async () => {
+        await opening;
+        return Object.assign(new EventEmitter(), {
+          _client: () => session,
+          target: () => target,
+          url: () => "about:blank",
+        });
+      },
+    } as unknown as Target;
+    const manager = new TargetInstrumentationManager(
+      { record: vi.fn(), getContext: () => ({}) } as any,
+      { error: vi.fn(), warn: vi.fn() } as any,
+    );
+    const attached = manager.attach(target, TargetType.PAGE, true);
+    expect(send).toHaveBeenCalledWith("Runtime.addBinding", expect.anything());
+    ready();
+    await attached;
+    expect(send.mock.calls.map(([method]) => method)).toEqual([
+      "Runtime.addBinding",
+      "Page.addScriptToEvaluateOnNewDocument",
+    ]);
+  });
+
   it("instruments a page on Puppeteer's own session instead of opening another", async () => {
     const send = vi.fn<(...args: any[]) => Promise<any>>().mockResolvedValue({});
     const session = new EventEmitter() as EventEmitter & {

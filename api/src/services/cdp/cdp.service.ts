@@ -461,12 +461,28 @@ export class CDPService extends EventEmitter {
   }
 
   private async handleNewTarget(target: Target) {
+    let filter: Promise<void> | undefined;
     if (target.type() === TargetType.PAGE) {
       this.queueMobileEmulation(target);
+      if (this.launchConfig?.runtimeSettingsApplied && target.url() === "about:blank") {
+        // Fetch uses its own session, so it needn't wait for Puppeteer to build the page.
+        filter = this.installRequestFilter(target);
+        // Observe an early rejection until page setup can close the page and propagate it.
+        filter.catch(() => {});
+      }
     }
 
     try {
-      await this.targetInstrumentationManager.attach(target, target.type() as TargetType);
+      // A plain checkpoint replaces its GPU process. Overlap logging with that
+      // startup; on emulated devices it competes with page initialization.
+      await this.targetInstrumentationManager.attach(
+        target,
+        target.type() as TargetType,
+        !!filter &&
+          !!this.launchConfig &&
+          "browserEmulatesDevice" in this.launchConfig &&
+          this.launchConfig.browserEmulatesDevice === false,
+      );
     } catch (error) {
       if (isTargetClosedError(error)) {
         this.logger.debug(
@@ -562,7 +578,7 @@ export class CDPService extends EventEmitter {
           return;
         }
 
-        await this.installRequestFilter(page);
+        await (filter ?? this.installRequestFilter(target));
 
         page.on("response", (response) => {
           if (response.url().startsWith("file://")) {
@@ -592,9 +608,9 @@ export class CDPService extends EventEmitter {
     }
   }
 
-  private async installRequestFilter(page: Page) {
+  private async installRequestFilter(target: Target) {
     const filterAllRequests = this.requiresRequestInterception();
-    const session = await page.createCDPSession();
+    const session = await target.createCDPSession();
     session.on("Fetch.requestPaused", async ({ requestId, request, resourceType }) => {
       try {
         if (request.url.startsWith("file://")) {
@@ -602,7 +618,10 @@ export class CDPService extends EventEmitter {
           await session
             .send("Fetch.failRequest", { requestId, errorReason: "AccessDenied" })
             .catch(() => {});
-          page.close().catch(() => {});
+          target
+            .page()
+            .then((page) => page?.close())
+            .catch(() => {});
           await this.endSession(ShutdownReason.SECURITY_VIOLATION);
         } else if (filterAllRequests && this.shouldBlockRequest(request.url, resourceType)) {
           await session.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
@@ -610,7 +629,9 @@ export class CDPService extends EventEmitter {
           await session.send("Fetch.continueRequest", { requestId });
         }
       } catch (error) {
-        if (!isTargetClosedError(error) && !page.isClosed()) {
+        if (isTargetClosedError(error)) return;
+        const page = await target.page().catch(() => null);
+        if (page && !page.isClosed()) {
           this.logger.error({ err: error }, "[CDPService] Failed to handle paused request");
         }
       }
