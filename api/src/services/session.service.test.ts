@@ -32,6 +32,7 @@ function createService({ withProxy = false } = {}) {
     getUserAgent: () => "test-agent",
     getDimensions: () => ({ width: 1920, height: 1080 }),
     endSession: vi.fn().mockResolvedValue(undefined),
+    startNewSession: vi.fn().mockResolvedValue(undefined),
   };
   const service = new SessionService({
     cdpService: cdpService as never,
@@ -81,4 +82,21 @@ describe("SessionService.endSession proxy accounting", () => {
     expect(released.proxyRxBytes).toBe(0);
     expect(released.proxyTxBytes).toBe(0);
   });
+});
+
+it("keeps an incoming session unavailable when browser launch cannot clear the files", async () => {
+  const { service, cdpService } = createService();
+  const { promise, reject } = Promise.withResolvers<void>();
+  cdpService.startNewSession.mockReturnValueOnce(promise);
+  const launch = service.startSession({
+    sessionId: "next",
+    timezone: "UTC",
+    credentials: undefined,
+  });
+  const outcome = expect(launch).rejects.toThrow("files cleanup failed");
+  await vi.waitFor(() => expect(cdpService.startNewSession).toHaveBeenCalledOnce());
+  expect(service.activeSession).toMatchObject({ id: "next", status: "idle" });
+  reject(new Error("files cleanup failed"));
+  await outcome;
+  expect(service.activeSession.status).toBe("idle");
 });
