@@ -133,6 +133,34 @@ describe("FileService session archives", () => {
     expect(await fs.promises.readdir(testDirectory)).toEqual(["files", "outside.txt"]);
   });
 
+  it("archives a browser download only after its final rename", async () => {
+    const { root } = await setup();
+    const partial = path.join(root, "report.csv.crdownload");
+    const complete = path.join(root, "report.csv");
+    await fs.promises.writeFile(partial, "part");
+    const pending = await server.inject(url);
+    expect(pending.statusCode).toBe(200);
+    expect(unzipFiles(pending.rawPayload)).toEqual(new Map());
+
+    await fs.promises.appendFile(partial, " two");
+    await fs.promises.rename(partial, complete);
+    expect(unzipFiles((await server.inject(url)).rawPayload)).toEqual(
+      new Map([["report.csv", "part two"]]),
+    );
+  });
+
+  it("keeps an explicit .crdownload upload but not a later browser file at the same path", async () => {
+    const { service, root } = await setup();
+    const filePath = "nested/archive.crdownload";
+    await service.saveFile({ filePath, stream: Readable.from("uploaded") });
+    expect(unzipFiles((await server.inject(url)).rawPayload).get(filePath)).toBe("uploaded");
+
+    const replacement = path.join(root, "replacement");
+    await fs.promises.writeFile(replacement, "partial!");
+    await fs.promises.rename(replacement, path.join(root, filePath));
+    expect(unzipFiles((await server.inject(url)).rawPayload).has(filePath)).toBe(false);
+  });
+
   it("returns a generic 500 for an early read failure and can retry", async () => {
     const { root } = await setup();
     const file = path.join(root, "input.txt");
