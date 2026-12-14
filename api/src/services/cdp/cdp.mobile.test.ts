@@ -206,9 +206,45 @@ describe("CDPService mobile device emulation", () => {
     await (service as any).applyDeviceMetricsOverride(page);
     expect(detach).toHaveBeenCalledOnce();
   });
+
+  test("leaves mobile emulation to the native browser when browserEmulatesDevice is set", async () => {
+    const service = serviceWith(mobileFingerprint);
+    Object.assign((service as any).launchConfig, { browserEmulatesDevice: true });
+    const send = vi.fn().mockResolvedValue({});
+
+    (service as any).queueMobileEmulation({ _session: () => ({ send }) });
+    expect(send).not.toHaveBeenCalled();
+
+    const page = fakePage();
+    await (service as any).applyDeviceMetricsOverride(page.page);
+    expect(page.page.createCDPSession).not.toHaveBeenCalled();
+    expect(page.send).not.toHaveBeenCalled();
+  });
 });
 
 describe("CDPService desktop device emulation", () => {
+  test("leaves desktop window sizing to the native browser", async () => {
+    const service = serviceWith(desktopFingerprint);
+    Object.assign((service as any).launchConfig, {
+      browserEmulatesDevice: true,
+    });
+    const page = fakePage();
+    await (service as any).applyDeviceMetricsOverride(page.page);
+    expect(page.page.createCDPSession).not.toHaveBeenCalled();
+    expect(page.send).not.toHaveBeenCalled();
+  });
+
+  test("skips without warning when browserEmulatesDevice is set and no fingerprint screen exists", async () => {
+    logger.warn.mockClear();
+    const service = serviceWith(desktopFingerprint);
+    Object.assign(service as any, { fingerprintData: null });
+    Object.assign((service as any).launchConfig, { browserEmulatesDevice: true });
+    const page = fakePage();
+    await (service as any).applyDeviceMetricsOverride(page.page);
+    expect(page.page.createCDPSession).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
   test("still applies its overrides on a short-lived session", async () => {
     const service = serviceWith(desktopFingerprint);
     const { page, send, detach } = fakePage();
