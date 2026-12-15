@@ -279,7 +279,14 @@ describe("CDPService desktop device emulation", () => {
 
     expect(page.createCDPSession).toHaveBeenCalledTimes(2);
     expect(detach).toHaveBeenCalledTimes(2);
-    expect(page.setUserAgent).toHaveBeenCalledWith(DESKTOP_UA);
+    expect(page.setUserAgent).toHaveBeenCalledWith(
+      DESKTOP_UA,
+      expect.objectContaining({
+        brands: [{ brand: "Chromium", version: "155" }],
+        platform: "Linux",
+        mobile: false,
+      }),
+    );
     expect(send).toHaveBeenCalledWith(
       "Page.setDeviceMetricsOverride",
       expect.objectContaining({

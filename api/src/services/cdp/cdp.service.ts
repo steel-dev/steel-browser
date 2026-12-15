@@ -1787,11 +1787,10 @@ export class CDPService extends EventEmitter {
       const { isMobile, navigatorPlatform, uaPlatform, override } =
         this.buildUserAgentOverride(fingerprintData);
 
-      if (isMobile) {
-        await page.setUserAgent(override.userAgent, override.userAgentMetadata);
-      } else {
-        await page.setUserAgent(override.userAgent);
-      }
+      // Puppeteer applies this on the page's own session, which outlives the short-lived
+      // desktop emulation session below. Without the metadata, Chrome reports empty UA-CH
+      // brands and platform once that session detaches.
+      await page.setUserAgent(override.userAgent, override.userAgentMetadata);
 
       await this.withEmulationSession(
         page,
