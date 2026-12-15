@@ -75,14 +75,17 @@ const desktopFingerprint = {
       renderer: "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620, OpenGL 4.6)",
     },
   },
-  headers: { "accept-language": "en-US,en;q=0.9" },
+  // Not the host's own locale, so the test can tell the override from Chrome's default.
+  headers: { "accept-language": "de-DE,de;q=0.9" },
 } as unknown as BrowserLauncherOptions["fingerprint"];
 
-function readClientHints(page: Page) {
+function readIdentity(page: Page) {
   return page.evaluate(async () => {
     const uaData = (navigator as any).userAgentData;
     const high = await uaData?.getHighEntropyValues(["platformVersion", "uaFullVersion"]);
     return {
+      navigatorPlatform: navigator.platform,
+      languages: [...navigator.languages],
       brands: uaData?.brands.map(
         (b: { brand: string; version: string }) => `${b.brand} ${b.version}`,
       ),
@@ -94,7 +97,7 @@ function readClientHints(page: Page) {
   });
 }
 
-describe.skipIf(!chrome)("CDPService desktop User-Agent Client Hints", () => {
+describe.skipIf(!chrome)("CDPService desktop User-Agent overrides", () => {
   let server: http.Server;
   let origin: string;
   let dataDir: string;
@@ -136,6 +139,8 @@ describe.skipIf(!chrome)("CDPService desktop User-Agent Client Hints", () => {
   }
 
   const expected = {
+    navigatorPlatform: "Linux x86_64",
+    languages: ["de-DE", "de"],
     brands: ["Chromium 145", "Google Chrome 145", "Not?A_Brand 24"],
     platform: "Linux",
     mobile: false,
@@ -143,23 +148,33 @@ describe.skipIf(!chrome)("CDPService desktop User-Agent Client Hints", () => {
     uaFullVersion: "145.0.7632.0",
   };
 
-  test("exposes the fingerprint's client hints on the primary page", async () => {
+  test("exposes the fingerprint's identity on the primary page", async () => {
     await start();
     const page = await service!.getPrimaryPage();
     await page.goto(origin);
 
     expect(await page.evaluate(() => navigator.userAgent)).toBe(DESKTOP_UA);
-    expect(await readClientHints(page)).toEqual(expected);
+    expect(await readIdentity(page)).toEqual(expected);
+    expect(requests.at(-1)?.["accept-language"]).toMatch(/^de-DE,de/);
     expect(requests.at(-1)?.["sec-ch-ua-platform"]).toBe('"Linux"');
     expect(requests.at(-1)?.["sec-ch-ua"]).toContain('"Google Chrome";v="145"');
   });
 
-  test("exposes the same client hints in a tab opened later", async () => {
+  test("exposes the same identity in a tab opened later", async () => {
     const browser = await start();
     const tab = await browser.newPage();
     await service!.waitForPageSetup(tab);
     await tab.goto(origin);
 
-    expect(await readClientHints(tab)).toEqual(expected);
+    expect(await readIdentity(tab)).toEqual(expected);
+  });
+
+  test("keeps the identity across navigations", async () => {
+    await start();
+    const page = await service!.getPrimaryPage();
+    await page.goto(origin);
+    await page.goto(`${origin}/second`);
+
+    expect(await readIdentity(page)).toEqual(expected);
   });
 });
