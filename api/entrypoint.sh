@@ -105,8 +105,11 @@ main() {
     fi
     start_nginx || exit 1
     
-    # Set required environment variables
-    export CDP_REDIRECT_PORT=9223
+    # Match the bundled nginx listener and its upstream only when nginx is running.
+    if [ "$START_NGINX" = "true" ]; then
+        export CDP_PORT=9222
+        export CDP_REDIRECT_PORT=9223
+    fi
     export DISPLAY=:10
     
     # Log environment state

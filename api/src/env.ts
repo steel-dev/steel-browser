@@ -15,7 +15,8 @@ const envSchema = z.object({
     .optional()
     .transform((val) => val === "true" || val === "1")
     .prefault("false"),
-  CDP_REDIRECT_PORT: z.string().optional().default("9222"),
+  CDP_PORT: z.coerce.number().int().min(1).max(65535).default(9222),
+  CDP_REDIRECT_PORT: z.string().optional(),
   CDP_DOMAIN: z.string().optional(),
   PROXY_URL: z.string().optional(),
   DEFAULT_HEADERS: z
