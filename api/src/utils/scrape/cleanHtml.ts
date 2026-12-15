@@ -15,6 +15,8 @@ export const cleanHtml = async (html: string): Promise<string> => {
     "embed",
   ]);
 
+  const tableCells = new Set(["td", "th"]);
+
   const blacklistedAttributes = [
     "style",
     "ping",
@@ -54,7 +56,11 @@ export const cleanHtml = async (html: string): Promise<string> => {
 
   // Remove empty elements
   elements.forEach((element) => {
-    if (!element.hasAttributes() && element.textContent?.trim() === "") {
+    if (
+      !tableCells.has(element.localName) &&
+      !element.hasAttributes() &&
+      element.textContent?.trim() === ""
+    ) {
       element.remove();
     }
   });
