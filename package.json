@@ -37,6 +37,9 @@
   "overrides": {
     "tar-fs": ">=3.1.1",
     "tar": "^7.5.22",
-    "basic-ftp": "^6.2.4"
+    "basic-ftp": "^6.2.4",
+    "chromium-bidi": {
+      "zod": "^4.6.7"
+    }
   }
 }
