@@ -4,9 +4,11 @@ services:
     shm_size: 2GB
     mem_limit: 8g
     memswap_limit: 8g
-    ports:
-      - "3000:3000"
-      - "9223:9223"
+    # No published ports: the API and CDP are only reachable through the gateway,
+    # which checks STEEL_API_KEY.
+    expose:
+      - "3000"
+      - "9223"
     volumes:
       - logs:/data/logs
       - exports:/tmp/steel-browser-exports
@@ -24,13 +26,33 @@ services:
 
   ui:
     image: ghcr.io/steel-dev/steel-browser-ui:latest
-    ports:
-      - "5173:80"
+    expose:
+      - "80"
     environment:
       - API_URL=${API_URL:-http://api:3000}
     depends_on:
       api:
         condition: service_healthy
+
+  gateway:
+    image: nginx:1.27-alpine
+    ports:
+      - "3000:3000" # API, key required
+      - "9223:9223" # CDP / browser control, key required
+      - "5173:5173" # UI, key required (first visit: /?apiKey=<key>)
+    environment:
+      - STEEL_API_KEY=${STEEL_API_KEY:?Set STEEL_API_KEY in .env (openssl rand -hex 32)}
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/auth.conf.template:/etc/nginx/auth.conf.template:ro
+      - ./nginx/entrypoint.sh:/steel-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/steel-entrypoint.sh"]
+    depends_on:
+      api:
+        condition: service_healthy
+      ui:
+        condition: service_started
+    restart: unless-stopped
 
 volumes:
   logs:
