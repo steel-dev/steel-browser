@@ -4,7 +4,10 @@ import type { FastifyBaseLogger } from "fastify";
 import { attachPageEvents } from "./page-events.js";
 import type { AttachPageEventsOptions } from "./page-events.js";
 import { attachCDPEvents } from "./cdp-events.js";
-import { attachBrowserInteractionEvents } from "./browser-interaction-events.js";
+import {
+  attachBrowserInteractionEvents,
+  installBrowserInteractionScript,
+} from "./browser-interaction-events.js";
 import { attachExtensionEvents } from "./extension-events.js";
 import { attachWorkerEvents } from "./worker-events.js";
 import type { AttachWorkerEventsOptions } from "./worker-events.js";
@@ -35,7 +38,7 @@ export class TargetInstrumentationManager {
     this.instrumentationOptions = instrumentationOptions ?? {};
   }
 
-  async attach(target: Target, type: TargetType) {
+  async attach(target: Target, type: TargetType, installInteractionsEarly = false) {
     const url = target.url?.() ?? "";
     const isExtensionTarget = url.startsWith("chrome-extension://");
     const isDedicatedWorker =
@@ -51,7 +54,14 @@ export class TargetInstrumentationManager {
     switch (type) {
       case TargetType.PAGE:
       case TargetType.BACKGROUND_PAGE: {
-        const page = await target.page();
+        const pendingPage = target.page();
+        // Puppeteer already owns this session while it initializes the blank page.
+        const earlySession: CDPSession | undefined =
+          installInteractionsEarly && type === TargetType.PAGE && url === "about:blank"
+            ? (target as any)._session?.()
+            : undefined;
+        const installation = earlySession && installBrowserInteractionScript(earlySession);
+        const page = await pendingPage;
         const puppeteerSession: CDPSession | undefined = (page as any)?._client?.();
         const session = puppeteerSession ?? (await target.createCDPSession());
         this.cdpSessions.set(sessionId, session);
@@ -64,7 +74,14 @@ export class TargetInstrumentationManager {
         if (page) {
           await attachPageEvents(page, session, this.logger, type, this.instrumentationOptions);
           if (!isExtensionTarget) {
-            await attachBrowserInteractionEvents(session, page, this.logger, type, sessionId);
+            await attachBrowserInteractionEvents(
+              session,
+              page,
+              this.logger,
+              type,
+              sessionId,
+              session === earlySession ? installation : undefined,
+            );
           }
         }
 

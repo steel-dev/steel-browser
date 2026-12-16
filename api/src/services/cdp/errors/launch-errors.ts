@@ -261,6 +261,20 @@ export class CleanupError extends BaseLaunchError {
   }
 }
 
+export class SessionFilesCleanupError extends BaseLaunchError {
+  readonly code = "FILES_CLEANUP_INCOMPLETE";
+
+  constructor(cause?: unknown) {
+    super(
+      LaunchErrorType.CLEANUP,
+      "Session files could not be cleared. Recreate the browser container.",
+      false,
+      { cleanupType: CleanupType.PRE_LAUNCH_FILE_CLEANUP },
+      cause,
+    );
+  }
+}
+
 /**
  * Thrown when the browser process fails to start or crashes immediately
  * Usually retryable as it may be a temporary issue

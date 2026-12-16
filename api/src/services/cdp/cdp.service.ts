@@ -59,8 +59,6 @@ import {
   BaseLaunchError,
   BrowserProcessError,
   BrowserProcessState,
-  CleanupError,
-  CleanupType,
   ConfigurationError,
   FingerprintError,
   FingerprintStage,
@@ -470,12 +468,28 @@ export class CDPService extends EventEmitter {
   }
 
   private async handleNewTarget(target: Target) {
+    let filter: Promise<void> | undefined;
     if (target.type() === TargetType.PAGE) {
       this.queueMobileEmulation(target);
+      if (this.launchConfig?.runtimeSettingsApplied && target.url() === "about:blank") {
+        // Fetch uses its own session, so it needn't wait for Puppeteer to build the page.
+        filter = this.installRequestFilter(target);
+        // Observe an early rejection until page setup can close the page and propagate it.
+        filter.catch(() => {});
+      }
     }
 
     try {
-      await this.targetInstrumentationManager.attach(target, target.type() as TargetType);
+      // A plain checkpoint replaces its GPU process. Overlap logging with that
+      // startup; on emulated devices it competes with page initialization.
+      await this.targetInstrumentationManager.attach(
+        target,
+        target.type() as TargetType,
+        !!filter &&
+          !!this.launchConfig &&
+          "browserEmulatesDevice" in this.launchConfig &&
+          this.launchConfig.browserEmulatesDevice === false,
+      );
     } catch (error) {
       if (isTargetClosedError(error)) {
         this.logger.debug(
@@ -571,7 +585,7 @@ export class CDPService extends EventEmitter {
           return;
         }
 
-        await this.installRequestFilter(page);
+        await (filter ?? this.installRequestFilter(target));
 
         page.on("response", (response) => {
           if (response.url().startsWith("file://")) {
@@ -601,9 +615,9 @@ export class CDPService extends EventEmitter {
     }
   }
 
-  private async installRequestFilter(page: Page) {
+  private async installRequestFilter(target: Target) {
     const filterAllRequests = this.requiresRequestInterception();
-    const session = await page.createCDPSession();
+    const session = await target.createCDPSession();
     session.on("Fetch.requestPaused", async ({ requestId, request, resourceType }) => {
       try {
         if (request.url.startsWith("file://")) {
@@ -611,7 +625,10 @@ export class CDPService extends EventEmitter {
           await session
             .send("Fetch.failRequest", { requestId, errorReason: "AccessDenied" })
             .catch(() => {});
-          page.close().catch(() => {});
+          target
+            .page()
+            .then((page) => page?.close())
+            .catch(() => {});
           await this.endSession(ShutdownReason.SECURITY_VIOLATION);
         } else if (filterAllRequests && this.shouldBlockRequest(request.url, resourceType)) {
           await session.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
@@ -619,7 +636,9 @@ export class CDPService extends EventEmitter {
           await session.send("Fetch.continueRequest", { requestId });
         }
       } catch (error) {
-        if (!isTargetClosedError(error) && !page.isClosed()) {
+        if (isTargetClosedError(error)) return;
+        const page = await target.page().catch(() => null);
+        if (page && !page.isClosed()) {
           this.logger.error({ err: error }, "[CDPService] Failed to handle paused request");
         }
       }
@@ -905,6 +924,11 @@ export class CDPService extends EventEmitter {
           }
           abandon.signal.throwIfAborted();
 
+          if (config && current !== config) {
+            await FileService.getInstance().cleanupFiles();
+            abandon.signal.throwIfAborted();
+          }
+
           // Session context injection - should throw error if it fails
           if (this.launchConfig?.sessionContext) {
             this.logger.debug(
@@ -970,21 +994,9 @@ export class CDPService extends EventEmitter {
           (error) => categorizeError(error, "configuration validation"),
         );
 
-        // File cleanup - non-critical, log errors but continue
         this.logger.info("[CDPService] Cleaning up files before browser launch");
-        await executeOptional(
-          this.logger,
-          async () => {
-            await FileService.getInstance().cleanupFiles();
-            this.logger.info("[CDPService] Files cleaned successfully before launch");
-          },
-          (error) =>
-            new CleanupError(
-              error instanceof Error ? error.message : String(error),
-              CleanupType.PRE_LAUNCH_FILE_CLEANUP,
-              error,
-            ),
-        );
+        await FileService.getInstance().cleanupFiles();
+        abandon.signal.throwIfAborted();
 
         const { options, userAgent, userDataDir, fingerprint } = this.launchConfig;
         this.fingerprintData = fingerprint ?? null;
@@ -1210,12 +1222,14 @@ export class CDPService extends EventEmitter {
         ];
 
         const dynamicArgs = [
-          this.launchConfig.dimensions ? "" : "--start-maximized",
+          this.browserEmulatesDevice() || this.launchConfig.dimensions ? "" : "--start-maximized",
           `--remote-debugging-address=${env.HOST}`,
           "--remote-debugging-port=9222",
-          `--window-size=${this.launchConfig.dimensions?.width ?? 1920},${
-            this.launchConfig.dimensions?.height ?? 1080
-          }`,
+          this.browserEmulatesDevice()
+            ? ""
+            : `--window-size=${this.launchConfig.dimensions?.width ?? 1920},${
+                this.launchConfig.dimensions?.height ?? 1080
+              }`,
           userAgent ? `--user-agent=${userAgent}` : "",
           this.launchConfig.options.proxyUrl
             ? `--proxy-server=${this.launchConfig.options.proxyUrl}`
@@ -1503,6 +1517,7 @@ export class CDPService extends EventEmitter {
       head,
       {
         target: this.wsEndpoint,
+        changeOrigin: true,
       },
       (error) => {
         if (error) {
@@ -1845,6 +1860,9 @@ export class CDPService extends EventEmitter {
 
   @traceable
   private async applyDeviceMetricsOverride(page: Page): Promise<void> {
+    // Preserve each window's viewport when the browser supplies its metrics.
+    if (this.browserEmulatesDevice()) return;
+
     const screen = this.fingerprintData?.fingerprint?.screen;
     if (!screen) {
       this.logger.warn(
@@ -1855,9 +1873,7 @@ export class CDPService extends EventEmitter {
 
     const isMobile = this.isMobileUserAgent(this.getUserAgent());
     const { metrics, touch } = this.buildDeviceMetrics(screen, isMobile);
-    const persist =
-      this.launchConfig?.runtimeSettingsApplied ||
-      (isMobile && this.isFingerprintInjectionEnabled());
+    const persist = this.launchConfig?.runtimeSettingsApplied || isMobile;
     await this.withEmulationSession(page, persist, async (session) => {
       await session.send("Page.setDeviceMetricsOverride", metrics);
       if (touch) {
@@ -1867,18 +1883,18 @@ export class CDPService extends EventEmitter {
   }
 
   private queueMobileEmulation(target: Target): void {
+    if (this.browserEmulatesDevice()) return;
     const fingerprintData = this.fingerprintData;
     const session = (target as any)._session?.() as CDPSession | undefined;
     if (!fingerprintData || !session) return;
     const { screen, navigator } = fingerprintData.fingerprint;
     if (!screen || !this.isMobileUserAgent(navigator.userAgent)) return;
-    if (!this.isFingerprintInjectionEnabled()) return;
 
     const { metrics, touch } = this.buildDeviceMetrics(screen, true);
     const sent = [
       session.send("Page.setDeviceMetricsOverride", metrics),
       ...(touch ? [session.send("Emulation.setTouchEmulationEnabled", touch)] : []),
-      ...(navigator.userAgentData
+      ...(this.isFingerprintInjectionEnabled() && navigator.userAgentData
         ? [
             session.send(
               "Emulation.setUserAgentOverride",
@@ -1957,11 +1973,15 @@ export class CDPService extends EventEmitter {
         screenOrientation:
           screen.height > screen.width
             ? { angle: 0, type: "portraitPrimary" }
-            : { angle: 90, type: "landscapePrimary" },
+            : { angle: isMobile ? 90 : 0, type: "landscapePrimary" },
         deviceScaleFactor: screen.devicePixelRatio,
       },
       touch: isMobile ? { enabled: true, maxTouchPoints } : null,
     };
+  }
+
+  public browserEmulatesDevice(): boolean {
+    return this.launchConfig?.browserEmulatesDevice === true;
   }
 
   private isFingerprintInjectionEnabled(): boolean {

@@ -36,6 +36,33 @@ describe("subscribeToScreencast", () => {
     vi.useRealTimers();
   });
 
+  it("leaves a phone the browser emulates at its own metrics", async () => {
+    const emulated = fakePage();
+    const sized = fakePage();
+    const phone = { width: 508, height: 1074, isMobile: true };
+
+    const leaveEmulated = await subscribeToScreencast(
+      "emulated-phone",
+      { ...phone, keepsPageMetrics: true },
+      fakeSocket(),
+      "json",
+      emulated.page,
+    );
+    const leaveSized = await subscribeToScreencast(
+      "sized-phone",
+      phone,
+      fakeSocket(),
+      "json",
+      sized.page,
+    );
+
+    expect(emulated.calls("Page.setDeviceMetricsOverride")).toBe(0);
+    expect(emulated.calls("Page.startScreencast")).toBe(1);
+    expect(sized.calls("Page.setDeviceMetricsOverride")).toBe(1);
+    leaveEmulated();
+    leaveSized();
+  });
+
   it("shares one screencast between viewers of the same page", async () => {
     const { page, emit, calls } = fakePage();
     const first = fakeSocket();

@@ -181,9 +181,9 @@ export class SessionService {
           }
         : resolvedDimensions;
 
-    await this.resetSessionInfo({
+    const session = await this.resetSessionInfo({
       id: sessionId || uuidv4(),
-      status: "live",
+      status: "idle",
       proxy: proxyUrl,
       solveCaptcha: false,
       dimensions: finalDimensions,
@@ -224,14 +224,14 @@ export class SessionService {
     const normalizedOptimize = normalizeOptimizeBandwidth(optimizeBandwidth);
 
     if (proxyUrl) {
-      this.activeSession.proxyServer = await this.proxyFactory(proxyUrl, normalizedOptimize);
-      await this.activeSession.proxyServer.listen();
+      session.proxyServer = await this.proxyFactory(proxyUrl, normalizedOptimize);
+      await session.proxyServer.listen();
     }
 
     const browserLauncherOptions: BrowserLauncherOptions = {
       options: {
         headless: headless ?? env.CHROME_HEADLESS,
-        proxyUrl: this.activeSession.proxyServer?.url,
+        proxyUrl: session.proxyServer?.url,
       },
       sessionContext,
       userAgent,
@@ -257,9 +257,10 @@ export class SessionService {
 
     if (isSelenium) {
       await this.cdpService.shutdown(ShutdownReason.MODE_SWITCH);
+      await this.fileService.cleanupFiles();
       await this.seleniumService.launch(browserLauncherOptions);
 
-      Object.assign(this.activeSession, {
+      Object.assign(session, {
         websocketUrl: "",
         debugUrl: "",
         sessionViewerUrl: "",
@@ -269,12 +270,10 @@ export class SessionService {
         dimensions: this.cdpService.getDimensions(),
         deviceConfig,
       });
-
-      return this.activeSession;
     } else {
       await this.cdpService.startNewSession(browserLauncherOptions);
 
-      Object.assign(this.activeSession, {
+      Object.assign(session, {
         websocketUrl: getBaseUrl("ws"),
         debugUrl: getUrl("v1/sessions/debug"),
         debuggerUrl: getUrl("v1/devtools/inspector.html"),
@@ -287,7 +286,11 @@ export class SessionService {
       });
     }
 
-    return this.activeSession;
+    if (this.activeSession !== session || session.status !== "idle") {
+      throw new Error("Session changed during launch");
+    }
+    session.status = "live";
+    return session;
   }
 
   public async endSession(): Promise<SessionDetails> {
@@ -339,7 +342,7 @@ export class SessionService {
     return this.cdpService.getNetworkUsage?.() ?? createEmptyNetworkUsage();
   }
 
-  private async resetSessionInfo(overrides?: Partial<SessionDetails>): Promise<SessionDetails> {
+  private async resetSessionInfo(overrides?: Partial<SessionDetails>): Promise<Session> {
     this.activeSession.complete();
 
     await this.activeSession.proxyServer?.close(true);
@@ -359,6 +362,10 @@ export class SessionService {
     };
 
     return this.activeSession;
+  }
+
+  public browserEmulatesDevice(): boolean {
+    return this.cdpService.browserEmulatesDevice();
   }
 
   public setProxyFactory(factory: ProxyFactory) {

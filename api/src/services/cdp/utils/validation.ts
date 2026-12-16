@@ -156,6 +156,9 @@ export async function isSimilarConfig(
   const currentSkipFingerprint = current.skipFingerprintInjection ?? false;
   const nextSkipFingerprint = next.skipFingerprintInjection ?? false;
 
+  const currentBrowserEmulatesDevice = current.browserEmulatesDevice ?? false;
+  const nextBrowserEmulatesDevice = next.browserEmulatesDevice ?? false;
+
   const currentWidth = current.dimensions?.width ?? 1920;
   const nextWidth = next.dimensions?.width ?? 1920;
 
@@ -180,6 +183,7 @@ export async function isSimilarConfig(
     currentUserAgent === nextUserAgent &&
     currentUserDataDir === nextUserDataDir &&
     currentSkipFingerprint === nextSkipFingerprint &&
+    currentBrowserEmulatesDevice === nextBrowserEmulatesDevice &&
     currentWidth === nextWidth &&
     currentHeight === nextHeight &&
     currentBlockAds === nextBlockAds &&
