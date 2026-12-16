@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "async_hooks";
 import { EventEmitter } from "events";
 import { FastifyBaseLogger } from "fastify";
 import {
@@ -16,7 +17,6 @@ import puppeteer, {
   Browser,
   BrowserContext,
   CDPSession,
-  HTTPRequest,
   Page,
   Protocol,
   Target,
@@ -24,26 +24,34 @@ import puppeteer, {
 } from "puppeteer-core";
 import { Duplex } from "stream";
 import { env } from "../../env.js";
-import { loadFingerprintScript } from "../../scripts/index.js";
+import { isFingerprintReinjectionRace, loadFingerprintScript } from "../../scripts/index.js";
 import { traceable, tracer } from "../../telemetry/tracer.js";
 import { BrowserEventType, BrowserLauncherOptions, EmitEvent } from "../../types/index.js";
+import type { SessionReusePolicy } from "../../types/browser.js";
 import {
+  tryParseUrl,
   isAdRequest,
   isHeavyMediaRequest,
   isHostBlocked,
   isUrlMatchingPatterns,
+  compileUrlPatterns,
+  normalizeHosts,
   isImageRequest,
 } from "../../utils/requests.js";
 import { filterHeaders, getChromeExecutablePath, installMouseHelper } from "../../utils/browser.js";
 import {
   deepMerge,
-  extractStorageForPage,
+  extractStorageForPageWithTimeout,
   getProfilePath,
   groupSessionStorageByOrigin,
   handleFrameNavigated,
+  injectStorageOnNewDocument,
+  safePageUrl,
 } from "../../utils/context.js";
 import { getExtensionPaths } from "../../utils/extensions.js";
 import { RetryManager, RetryOptions } from "../../utils/retry.js";
+import { isTargetClosedError } from "../../utils/target-closed.js";
+import { publicHost } from "../../utils/url.js";
 import { ChromeContextService } from "../context/chrome-context.service.js";
 import { SessionData } from "../context/types.js";
 import { FileService } from "../file.service.js";
@@ -51,8 +59,7 @@ import {
   BaseLaunchError,
   BrowserProcessError,
   BrowserProcessState,
-  CleanupError,
-  CleanupType,
+  ConfigurationError,
   FingerprintError,
   FingerprintStage,
   LaunchTimeoutError,
@@ -67,7 +74,7 @@ import {
   SessionContextType,
   categorizeError,
 } from "./errors/launch-errors.js";
-import { BasePlugin } from "./plugins/core/base-plugin.js";
+import { BasePlugin, ShutdownReason } from "./plugins/core/base-plugin.js";
 import { PluginManager } from "./plugins/core/plugin-manager.js";
 import { isSimilarConfig, validateLaunchConfig, validateTimezone } from "./utils/validation.js";
 import { TargetInstrumentationManager } from "./instrumentation/target-manager.js";
@@ -76,19 +83,39 @@ import {
   BrowserLogger,
 } from "./instrumentation/browser-logger.js";
 import { executeBestEffort, executeCritical, executeOptional } from "./utils/error-handlers.js";
+import { ProfileInUseError, releaseStaleProfileLock } from "./utils/profile-lock.js";
+import "./utils/serialize-session-creation.js";
+import { collectSessionData, mergePageStorage, type PagesStorage } from "./utils/session-data.js";
 import { TimezoneFetcher } from "../timezone-fetcher.service.js";
+
+const LAUNCH_TIMEOUT_MS = 60_000;
+
+// Puppeteer launch defaults real Chrome never runs with: pages could tell an
+// automated browser by popups opening without a click, by history updates
+// that are never rate limited, and by hidden tabs whose timers and frames keep
+// running at full speed. Passing a flag in the launch args keeps it.
+export const AUTOMATION_DEFAULT_ARGS = [
+  "--enable-automation",
+  "--disable-popup-blocking",
+  "--disable-ipc-flooding-protection",
+  "--disable-background-timer-throttling",
+  "--disable-renderer-backgrounding",
+  "--disable-backgrounding-occluded-windows",
+];
 
 export class CDPService extends EventEmitter {
   private logger: FastifyBaseLogger;
   private keepAlive: boolean;
 
   private browserInstance: Browser | null;
+  private ownBrowserPid?: number;
   private wsEndpoint: string | null;
   private fingerprintData: BrowserFingerprintWithHeaders | null;
   private sessionContext: SessionData | null;
   private chromeExecPath: string;
   private wsProxyServer: httpProxy;
   private primaryPage: Page | null;
+  private downloadSettings: CDPSession | null = null;
   private launchConfig?: BrowserLauncherOptions;
   private defaultLaunchConfig: BrowserLauncherOptions;
   private currentSessionConfig: BrowserLauncherOptions | null;
@@ -96,11 +123,22 @@ export class CDPService extends EventEmitter {
   private defaultTimezone: string;
   private pluginManager: PluginManager;
   private trackedOrigins: Set<string> = new Set<string>();
+  private crashedPages: WeakSet<Page> = new WeakSet<Page>();
+  private emulationSessions: WeakMap<Page, Promise<CDPSession>> = new WeakMap();
   private chromeSessionService: ChromeContextService;
   private retryManager: RetryManager;
   private targetInstrumentationManager: TargetInstrumentationManager;
   private instrumentationLogger: BrowserLogger;
 
+  private blockedHosts: string[] = [];
+  private compiledUrlPatterns: RegExp[] = [];
+  private pageSetups = new Map<string, Promise<void>>();
+  private launchQueue: Promise<unknown> = Promise.resolve();
+  private reusePolicy?: SessionReusePolicy;
+  private sessionPageSettings = new WeakMap<Page, Promise<void>>();
+  private readonly preparationContext = new AsyncLocalStorage<AbortSignal>();
+  private readonly browsersRequiringRelaunch = new WeakSet<Browser>();
+  private loadedExtensionPaths = new Set<string>();
   private launchMutators: ((config: BrowserLauncherOptions) => Promise<void> | void)[] = [];
   private shutdownMutators: ((config: BrowserLauncherOptions | null) => Promise<void> | void)[] =
     [];
@@ -148,7 +186,7 @@ export class CDPService extends EventEmitter {
       options: {
         headless: env.CHROME_HEADLESS,
         args: [],
-        ignoreDefaultArgs: ["--enable-automation"],
+        ignoreDefaultArgs: [...AUTOMATION_DEFAULT_ARGS],
       },
       blockAds: true,
       extensions: [],
@@ -174,6 +212,8 @@ export class CDPService extends EventEmitter {
     this.targetInstrumentationManager = new TargetInstrumentationManager(
       this.instrumentationLogger,
       this.logger,
+      undefined,
+      this.pluginManager.onTargetSession.bind(this.pluginManager),
     );
     this.instrumentationLogger?.on?.(EmitEvent.Log, (event, context) => {
       this.emit(EmitEvent.Log, event);
@@ -187,6 +227,19 @@ export class CDPService extends EventEmitter {
 
   public getLogger(name: string) {
     return this.logger.child({ component: name });
+  }
+
+  public setChromeExecPath(execPath: string): void {
+    this.chromeExecPath = execPath;
+  }
+
+  /** Proxy served for launches that don't set their own proxy URL. */
+  public setDefaultProxyUrl(proxyUrl?: string): void {
+    // Replace rather than mutate: the launch config may describe the running browser.
+    this.defaultLaunchConfig = {
+      ...this.defaultLaunchConfig,
+      options: { ...this.defaultLaunchConfig.options, proxyUrl },
+    };
   }
 
   public setProxyWebSocketHandler(
@@ -213,6 +266,43 @@ export class CDPService extends EventEmitter {
 
   public registerLaunchHook(fn: (config: BrowserLauncherOptions) => Promise<void> | void) {
     this.launchMutators.push(fn);
+  }
+
+  /**
+   * If canReuse returns false, launch falls back to its usual configuration comparison.
+   * If canReuse throws or outlasts the launch timeout, the launch fails without that fallback.
+   */
+  public setReusePolicy(policy: SessionReusePolicy): void {
+    this.reusePolicy = policy;
+  }
+
+  /** Loads requested extensions that are missing from the running browser. */
+  public async loadSessionExtensions(config: BrowserLauncherOptions): Promise<void> {
+    this.preparationContext.getStore()?.throwIfAborted();
+    const browser = this.browserInstance;
+    if (!browser || this.shuttingDown) {
+      throw new Error("There is no running browser to load extensions into");
+    }
+    const loadedPaths = this.loadedExtensionPaths;
+    const requested = [
+      ...(await getExtensionPaths([
+        ...(config.options?.headless ? ["recorder"] : []),
+        ...(config.extensions ?? []),
+      ])),
+      ...(config.extra?.orgExtensions?.paths ?? []),
+    ];
+    const paths = [...new Set(requested)].filter((path) => !loadedPaths.has(path));
+    if (paths.length === 0) return;
+    const session = await browser.target().createCDPSession();
+    try {
+      for (const path of paths) {
+        this.preparationContext.getStore()?.throwIfAborted();
+        await session.send("Extensions.loadUnpacked", { path });
+        loadedPaths.add(path);
+      }
+    } finally {
+      await session.detach().catch(() => {});
+    }
   }
 
   public registerShutdownHook(fn: (config: BrowserLauncherOptions | null) => Promise<void> | void) {
@@ -244,7 +334,8 @@ export class CDPService extends EventEmitter {
   }
 
   private getDebuggerBase(): { baseUrl: string; protocol: string; wsProtocol: string } {
-    const baseUrl = env.CDP_DOMAIN ?? env.DOMAIN ?? `${env.HOST}:${env.CDP_REDIRECT_PORT}`;
+    const baseUrl =
+      env.CDP_DOMAIN ?? env.DOMAIN ?? `${publicHost(env.HOST)}:${env.CDP_REDIRECT_PORT}`;
     const protocol = env.USE_SSL ? "https" : "http";
     const wsProtocol = env.USE_SSL ? "wss" : "ws";
     return { baseUrl, protocol, wsProtocol };
@@ -262,14 +353,41 @@ export class CDPService extends EventEmitter {
     }`;
   }
 
-  public async refreshPrimaryPage() {
+  public async refreshPrimaryPage(signal?: AbortSignal) {
+    const previous = this.primaryPage;
+    const isCurrent = () => !signal?.aborted && this.primaryPage === previous;
     const newPage = await this.createPage();
-    if (this.primaryPage) {
+    if (isCurrent() && this.launchConfig?.runtimeSettingsApplied) {
+      try {
+        await this.applySessionSettings(newPage);
+        await this.waitForPageSetup(newPage);
+      } catch (error) {
+        await newPage.close().catch(() => {});
+        throw error;
+      }
+    }
+    if (isCurrent() && previous && !previous.isClosed()) {
       // Notify plugins before page close
-      await this.pluginManager.onBeforePageClose(this.primaryPage);
-      await this.primaryPage.close();
+      await this.pluginManager.onBeforePageClose(previous);
+    }
+    if (!isCurrent()) {
+      await newPage.close().catch(() => {});
+      return;
     }
     this.primaryPage = newPage;
+    if (previous && !previous.isClosed()) {
+      await previous.close();
+    }
+  }
+
+  private async closeRetainedPages(pages: Page[]): Promise<void> {
+    for (const page of pages) {
+      if (page === this.primaryPage || page.isClosed()) continue;
+      await this.pluginManager.onBeforePageClose(page);
+      await page.close().catch((error) => {
+        if (!page.isClosed()) throw error;
+      });
+    }
   }
 
   public registerPlugin(plugin: BasePlugin) {
@@ -310,20 +428,94 @@ export class CDPService extends EventEmitter {
     }
   }
 
+  private setUpTarget(target: Target): Promise<void> {
+    const targetId = (target as any)._targetId as string;
+    const setup = this.handleNewTarget(target);
+    const handledSetup: Promise<void> = setup
+      .catch((error) => {
+        if (isTargetClosedError(error)) {
+          this.logger.debug(
+            { err: error },
+            "[CDPService] Target closed while handling targetcreated",
+          );
+          return;
+        }
+        this.logger.error({ err: error }, "[CDPService] Unhandled error in handleNewTarget");
+      })
+      .finally(() => {
+        if (this.pageSetups.get(targetId) === pendingSetup) {
+          this.pageSetups.delete(targetId);
+        }
+      });
+    const pendingSetup = this.launchConfig?.runtimeSettingsApplied ? setup : handledSetup;
+    this.pageSetups.set(targetId, pendingSetup);
+    return handledSetup;
+  }
+
+  public async waitForPageSetup(page: Page): Promise<void> {
+    await this.pageSetups.get(this.getTargetId(page));
+    if (this.launchConfig?.runtimeSettingsApplied) {
+      await this.sessionPageSettings.get(page);
+      if (page.isClosed()) throw new Error("The session page closed during configuration");
+    }
+  }
+
   private async handleNewTarget(target: Target) {
+    let filter: Promise<void> | undefined;
+    if (target.type() === TargetType.PAGE) {
+      this.queueMobileEmulation(target);
+      if (this.launchConfig?.runtimeSettingsApplied && target.url() === "about:blank") {
+        // Fetch uses its own session, so it needn't wait for Puppeteer to build the page.
+        filter = this.installRequestFilter(target);
+        // Observe an early rejection until page setup can close the page and propagate it.
+        filter.catch(() => {});
+      }
+    }
+
     try {
-      await this.targetInstrumentationManager.attach(target, target.type() as TargetType);
+      // A plain checkpoint replaces its GPU process. Overlap logging with that
+      // startup; on emulated devices it competes with page initialization.
+      await this.targetInstrumentationManager.attach(
+        target,
+        target.type() as TargetType,
+        !!filter &&
+          !!this.launchConfig &&
+          "browserEmulatesDevice" in this.launchConfig &&
+          this.launchConfig.browserEmulatesDevice === false,
+      );
     } catch (error) {
+      if (isTargetClosedError(error)) {
+        this.logger.debug(
+          { err: error },
+          "[CDPService] Target closed while attaching instrumentation",
+        );
+        return;
+      }
       this.logger.error({ err: error }, `[CDPService] Error attaching target instrumentation`);
     }
 
     if (target.type() === TargetType.PAGE) {
       const page = await target.page().catch((e) => {
+        if (isTargetClosedError(e)) {
+          this.logger.debug({ err: e }, "[CDPService] Target closed before page handle was ready");
+          return null;
+        }
         this.logger.error(`Error handling new target in CDPService: ${e}`);
         return null;
       });
 
-      if (page) {
+      if (!page || page.isClosed()) {
+        return;
+      }
+
+      // Puppeteer emits "error" when the renderer for this page crashes. The browser
+      // process survives, so CDP calls against the page hang instead of rejecting.
+      page.on("error", (err) => {
+        this.crashedPages.add(page);
+        this.logger.error({ err, url: safePageUrl(page) }, "[CDPService] Page renderer crashed");
+      });
+
+      try {
         try {
           const url = page.url();
           if (url && url.startsWith("http")) {
@@ -338,22 +530,41 @@ export class CDPService extends EventEmitter {
         // Notify plugins about the new page
         await this.pluginManager.onPageCreated(page);
 
-        // Only install mouse helper in headless mode
-        if (this.launchConfig?.options?.headless) {
-          installMouseHelper(page, this.launchConfig?.deviceConfig?.device || "desktop");
+        if (page.isClosed()) {
+          return;
         }
 
-        if (this.launchConfig?.customHeaders) {
+        // Only install mouse helper in headless mode
+        if (this.launchConfig?.options?.headless) {
+          try {
+            await installMouseHelper(page, this.launchConfig?.deviceConfig?.device || "desktop");
+          } catch (error) {
+            if (isTargetClosedError(error) || page.isClosed()) throw error;
+            this.logger.warn({ err: error }, "[CDPService] Could not install the mouse helper");
+          }
+        }
+
+        if (!this.launchConfig?.runtimeSettingsApplied && this.launchConfig?.customHeaders) {
           await page.setExtraHTTPHeaders({
             ...env.DEFAULT_HEADERS,
             ...this.launchConfig.customHeaders,
           });
-        } else if (env.DEFAULT_HEADERS) {
+        } else if (!this.launchConfig?.runtimeSettingsApplied && env.DEFAULT_HEADERS) {
           await page.setExtraHTTPHeaders(env.DEFAULT_HEADERS);
         }
 
+        if (this.launchConfig?.runtimeSettingsApplied) {
+          await this.applySessionSettings(page);
+        } else {
+          await this.applyDeviceMetricsOverride(page);
+        }
+
         // Inject fingerprint only if it's not skipped
-        if (!env.SKIP_FINGERPRINT_INJECTION) {
+        if (
+          !this.launchConfig?.runtimeSettingsApplied &&
+          !env.SKIP_FINGERPRINT_INJECTION &&
+          !this.launchConfig?.skipFingerprintInjection
+        ) {
           // Use our safer fingerprint injection method instead of FingerprintInjector
           await this.injectFingerprintSafely(page, this.fingerprintData);
           this.logger.debug("[CDPService] Injected fingerprint into page");
@@ -363,9 +574,11 @@ export class CDPService extends EventEmitter {
           );
         }
 
-        await page.setRequestInterception(true);
+        if (page.isClosed()) {
+          return;
+        }
 
-        page.on("request", (request) => this.handlePageRequest(request, page));
+        await (filter ?? this.installRequestFilter(target));
 
         page.on("response", (response) => {
           if (response.url().startsWith("file://")) {
@@ -373,69 +586,127 @@ export class CDPService extends EventEmitter {
               `[CDPService] Blocked response from file protocol: ${response.url()}`,
             );
             page.close().catch(() => {});
-            this.shutdown();
+            this.endSession(ShutdownReason.SECURITY_VIOLATION);
           }
         });
+      } catch (error) {
+        if (this.launchConfig?.runtimeSettingsApplied) {
+          if (!page.isClosed()) await page.close().catch(() => {});
+          throw error;
+        }
+        if (isTargetClosedError(error) || page.isClosed()) {
+          this.logger.debug(
+            { err: error },
+            "[CDPService] Target closed while configuring a new page",
+          );
+          return;
+        }
+        this.logger.error({ err: error }, "[CDPService] Error configuring new page");
       }
     } else if (target.type() === TargetType.BACKGROUND_PAGE) {
       this.logger.info(`[CDPService] Background page created: ${target.url()}`);
     }
   }
 
-  private async handlePageRequest(request: HTTPRequest, page: Page) {
-    const headers = request.headers();
-    delete headers["accept-language"]; // Patch to help with headless detection
+  private async installRequestFilter(target: Target) {
+    const filterAllRequests = this.requiresRequestInterception();
+    const session = await target.createCDPSession();
+    session.on("Fetch.requestPaused", async ({ requestId, request, resourceType }) => {
+      try {
+        if (request.url.startsWith("file://")) {
+          this.logger.error(`[CDPService] Blocked request to file protocol: ${request.url}`);
+          await session
+            .send("Fetch.failRequest", { requestId, errorReason: "AccessDenied" })
+            .catch(() => {});
+          target
+            .page()
+            .then((page) => page?.close())
+            .catch(() => {});
+          await this.endSession(ShutdownReason.SECURITY_VIOLATION);
+        } else if (filterAllRequests && this.shouldBlockRequest(request.url, resourceType)) {
+          await session.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+        } else {
+          await session.send("Fetch.continueRequest", { requestId });
+        }
+      } catch (error) {
+        if (isTargetClosedError(error)) return;
+        const page = await target.page().catch(() => null);
+        if (page && !page.isClosed()) {
+          this.logger.error({ err: error }, "[CDPService] Failed to handle paused request");
+        }
+      }
+    });
+    try {
+      // Puppeteer's setRequestInterception also claims auth challenges. Leave those to the client.
+      await session.send("Fetch.enable", {
+        handleAuthRequests: false,
+        patterns: [{ urlPattern: filterAllRequests ? "*" : "file://*", requestStage: "Request" }],
+      });
+    } catch (error) {
+      await session.detach().catch(() => {});
+      throw error;
+    }
+  }
+
+  private requiresRequestInterception(): boolean {
+    if (this.launchConfig?.blockAds || this.compiledUrlPatterns.length > 0) {
+      return true;
+    }
 
     const optimize = this.launchConfig?.optimizeBandwidth;
-    const blockedHosts = typeof optimize === "object" ? optimize.blockHosts : undefined;
-    const blockedUrlPatterns = typeof optimize === "object" ? optimize.blockUrlPatterns : undefined;
+    if (!optimize || typeof optimize === "boolean") {
+      return optimize === true;
+    }
 
-    if (this.launchConfig?.blockAds && isAdRequest(request.url())) {
-      this.logger.info(`[CDPService] Blocked request to ad related resource: ${request.url()}`);
-      await request.abort();
-      return;
+    return Boolean(
+      optimize.blockImages ||
+        optimize.blockMedia ||
+        optimize.blockStylesheets ||
+        optimize.blockHosts?.length ||
+        optimize.blockUrlPatterns?.length,
+    );
+  }
+
+  private shouldBlockRequest(url: string, resourceType: Protocol.Network.ResourceType): boolean {
+    const parsed = tryParseUrl(url);
+
+    const optimize = this.launchConfig?.optimizeBandwidth;
+    const isOptimizeObject = typeof optimize === "object";
+
+    if (parsed && this.launchConfig?.blockAds && isAdRequest(parsed)) {
+      this.logger.debug(`[CDPService] Blocked request to ad related resource: ${url}`);
+      return true;
     }
 
     if (
-      isHostBlocked(request.url(), blockedHosts) ||
-      isUrlMatchingPatterns(request.url(), blockedUrlPatterns)
+      (parsed && isHostBlocked(parsed, this.blockedHosts)) ||
+      isUrlMatchingPatterns(url, this.compiledUrlPatterns)
     ) {
-      this.logger.info(`[CDPService] Blocked request to blocked host or pattern: ${request.url()}`);
-      await request.abort();
-      return;
+      this.logger.debug(`[CDPService] Blocked request to blocked host or pattern: ${url}`);
+      return true;
     }
 
     // Block resources via optimizeBandwidth
-    const blockImages = typeof optimize === "object" ? !!optimize.blockImages : false;
-    const blockMedia = typeof optimize === "object" ? !!optimize.blockMedia : false;
-    const blockStylesheets = typeof optimize === "object" ? !!optimize.blockStylesheets : false;
+    const blockImages = isOptimizeObject ? !!optimize.blockImages : false;
+    const blockMedia = isOptimizeObject ? !!optimize.blockMedia : false;
+    const blockStylesheets = isOptimizeObject ? !!optimize.blockStylesheets : false;
 
-    if (blockImages || blockMedia || blockStylesheets) {
-      const resourceType = request.resourceType();
+    if (parsed && (blockImages || blockMedia || blockStylesheets)) {
       if (
-        (blockImages && (resourceType === "image" || isImageRequest(request.url()))) ||
-        (blockMedia && (resourceType === "media" || isHeavyMediaRequest(request.url()))) ||
-        (blockStylesheets && resourceType === "stylesheet")
+        (blockImages && (resourceType === "Image" || isImageRequest(parsed))) ||
+        (blockMedia && (resourceType === "Media" || isHeavyMediaRequest(parsed))) ||
+        (blockStylesheets && resourceType === "Stylesheet")
       ) {
-        this.logger.info(
+        this.logger.debug(
           `[CDPService] Blocked ${resourceType} resource due to optimizeBandwidth (${
             blockImages ? "blockImages" : ""
-          }${blockMedia ? "blockMedia" : ""}${
-            blockStylesheets ? "blockStylesheets" : ""
-          }): ${request.url()}`,
+          }${blockMedia ? "blockMedia" : ""}${blockStylesheets ? "blockStylesheets" : ""}): ${url}`,
         );
-        await request.abort();
-        return;
+        return true;
       }
     }
 
-    if (request.url().startsWith("file://")) {
-      this.logger.error(`[CDPService] Blocked request to file protocol: ${request.url()}`);
-      page.close().catch(() => {});
-      this.shutdown();
-    } else {
-      await request.continue({ headers });
-    }
+    return false;
   }
 
   public async createPage(): Promise<Page> {
@@ -452,16 +723,17 @@ export class CDPService extends EventEmitter {
   }
 
   @traceable
-  public async shutdown(): Promise<void> {
+  public async shutdown(reason: ShutdownReason): Promise<void> {
     this.shuttingDown = true;
-    this.logger.info(`[CDPService] Shutting down and cleaning up resources`);
+    this.logger.info(`[CDPService] Shutting down and cleaning up resources (reason: ${reason})`);
+    this.chromeSessionService.invalidate();
 
     try {
       if (this.browserInstance) {
         await this.pluginManager.onBrowserClose(this.browserInstance);
       }
 
-      await this.pluginManager.onShutdown();
+      await this.pluginManager.onShutdown(reason);
 
       this.removeAllHandlers();
       await this.browserInstance?.close();
@@ -477,6 +749,9 @@ export class CDPService extends EventEmitter {
       }
 
       this.fingerprintData = null;
+      delete this.launchConfig?.runtimeSettingsApplied;
+      this.sessionPageSettings = new WeakMap();
+      this.loadedExtensionPaths = new Set();
       this.currentSessionConfig = null;
       this.browserInstance = null;
       this.wsEndpoint = null;
@@ -523,7 +798,7 @@ export class CDPService extends EventEmitter {
         return await this.launchInternal(config);
       } catch (error) {
         try {
-          await this.pluginManager.onShutdown();
+          await this.pluginManager.onShutdown(ShutdownReason.LAUNCH_FAILURE);
           await this.shutdownHook();
         } catch (e) {
           this.logger.warn(
@@ -534,43 +809,118 @@ export class CDPService extends EventEmitter {
       }
     };
 
-    // Use retry mechanism for the launch process
-    const result = await this.retryManager.executeWithRetry(
-      operation,
-      "Browser Launch",
-      retryOptions,
-    );
-
-    return result.result;
+    const launched = this.launchQueue.then(async () => {
+      if (this.browserInstance && this.reusePolicy && this.isReadyForReuse(this.browserInstance)) {
+        const reused = await this.launchInternal(config, this.reusePolicy);
+        if (reused) return reused;
+      }
+      const result = await this.retryManager.executeWithRetry(
+        operation,
+        "Browser Launch",
+        retryOptions,
+      );
+      return result.result;
+    });
+    this.launchQueue = launched.catch(() => undefined);
+    return launched;
   }
 
+  private isReadyForReuse(browser: Browser): boolean {
+    return (
+      browser === this.browserInstance &&
+      !this.shuttingDown &&
+      !this.browsersRequiringRelaunch.has(browser)
+    );
+  }
+
+  private launchInternal(config?: BrowserLauncherOptions): Promise<Browser>;
+  private launchInternal(
+    config: BrowserLauncherOptions | undefined,
+    policy: SessionReusePolicy,
+  ): Promise<Browser | null>;
   @traceable
-  private async launchInternal(config?: BrowserLauncherOptions): Promise<Browser> {
+  private async launchInternal(
+    config?: BrowserLauncherOptions,
+    policy?: SessionReusePolicy,
+  ): Promise<Browser | null> {
+    let preparingBrowser: Browser | undefined;
+    const abandon = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
     try {
       const launchTimeout = new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new LaunchTimeoutError(60000)), 60000);
+        timer = setTimeout(() => {
+          abandon.abort(new LaunchTimeoutError(LAUNCH_TIMEOUT_MS));
+          reject(abandon.signal.reason);
+        }, LAUNCH_TIMEOUT_MS);
       });
 
       const launchProcess = (async () => {
-        const shouldReuseInstance =
-          this.browserInstance &&
-          (await isSimilarConfig(this.launchConfig, config || this.defaultLaunchConfig));
+        const next = config || this.defaultLaunchConfig;
+        const running = this.browserInstance;
+        const current = this.launchConfig;
+        const canReuseBrowser =
+          running &&
+          current &&
+          (policy
+            ? await policy.canReuse(current, next)
+            : this.isReadyForReuse(running) &&
+              !current.runtimeSettingsApplied &&
+              (await isSimilarConfig(current, next)));
+        abandon.signal.throwIfAborted();
 
-        if (shouldReuseInstance) {
-          this.logger.info(
-            "[CDPService] Reusing existing browser instance with default configuration.",
-          );
+        if (canReuseBrowser && this.isReadyForReuse(running)) {
+          let outgoingPages: Page[] = [];
+          if (policy) {
+            validateLaunchConfig(next);
+            next.timezone = validateTimezone(
+              this.logger,
+              next.timezone ?? Promise.resolve(this.defaultTimezone),
+            );
+            void next.timezone.catch(() => {});
+            preparingBrowser = running;
+            outgoingPages = await running.pages();
+            abandon.signal.throwIfAborted();
+            await this.preparationContext.run(abandon.signal, () => policy.prepare(next, running));
+            abandon.signal.throwIfAborted();
+            if (!this.isReadyForReuse(running)) {
+              throw new Error("Browser preparation did not complete");
+            }
+            this.fingerprintData = next.fingerprint ?? null;
+            next.runtimeSettingsApplied = true;
+          }
+          this.logger.info("[CDPService] Reusing existing browser instance.");
           this.launchConfig = config || this.defaultLaunchConfig;
+          this.currentSessionConfig = this.launchConfig;
+
+          const reuseOptimize = this.launchConfig.optimizeBandwidth;
+          const reusePatterns =
+            typeof reuseOptimize === "object" ? reuseOptimize.blockUrlPatterns : undefined;
+          this.compiledUrlPatterns = reusePatterns?.length ? compileUrlPatterns(reusePatterns) : [];
+          const reuseHosts =
+            typeof reuseOptimize === "object" ? reuseOptimize.blockHosts : undefined;
+          this.blockedHosts = reuseHosts?.length ? normalizeHosts(reuseHosts) : [];
 
           await executeCritical(
-            async () => this.refreshPrimaryPage(),
+            async () => this.refreshPrimaryPage(policy ? abandon.signal : undefined),
             (error) =>
-              new BrowserProcessError(
-                "Failed to refresh primary page when reusing browser instance",
-                BrowserProcessState.PAGE_REFRESH,
-                error,
-              ),
+              error instanceof ConfigurationError
+                ? error
+                : new BrowserProcessError(
+                    "Failed to refresh primary page when reusing browser instance",
+                    BrowserProcessState.PAGE_REFRESH,
+                    error,
+                  ),
           );
+          if (policy) {
+            await this.closeRetainedPages(outgoingPages);
+            await this.launchConfig.timezone;
+          }
+          abandon.signal.throwIfAborted();
+
+          if (config && current !== config) {
+            await FileService.getInstance().cleanupFiles();
+            abandon.signal.throwIfAborted();
+          }
 
           // Session context injection - should throw error if it fails
           if (this.launchConfig?.sessionContext) {
@@ -591,21 +941,44 @@ export class CDPService extends EventEmitter {
               },
             );
           }
-          await this.pluginManager.onBrowserReady(this.launchConfig);
-
-          return this.browserInstance!;
+          abandon.signal.throwIfAborted();
+          if (!this.shuttingDown && this.browserInstance) {
+            await this.pluginManager.onBrowserReady(this.launchConfig);
+          } else {
+            this.logger.warn(
+              `[CDPService] Skipping onBrowserReady: shuttingDown=${
+                this.shuttingDown
+              }, browserInstance=${!!this.browserInstance}`,
+            );
+          }
+          abandon.signal.throwIfAborted();
+          if (!this.isReadyForReuse(running)) {
+            throw new Error("Browser configuration changed during reuse");
+          }
+          return running;
+        } else if (policy) {
+          return null;
         } else if (this.browserInstance) {
           this.logger.info(
             "[CDPService] Existing browser instance detected. Closing it before launching a new one.",
           );
           await executeBestEffort(
             this.logger,
-            async () => this.shutdown(),
+            async () => this.shutdown(ShutdownReason.RELAUNCH),
             "Error during shutdown before launch",
           );
+          abandon.signal.throwIfAborted();
         }
 
         this.launchConfig = config || this.defaultLaunchConfig;
+        delete this.launchConfig.runtimeSettingsApplied;
+
+        const optimize = this.launchConfig.optimizeBandwidth;
+        const rawPatterns = typeof optimize === "object" ? optimize.blockUrlPatterns : undefined;
+        this.compiledUrlPatterns = rawPatterns?.length ? compileUrlPatterns(rawPatterns) : [];
+        const rawHosts = typeof optimize === "object" ? optimize.blockHosts : undefined;
+        this.blockedHosts = rawHosts?.length ? normalizeHosts(rawHosts) : [];
+
         this.logger.info("[CDPService] Launching new browser instance.");
 
         // Validate configuration
@@ -614,21 +987,9 @@ export class CDPService extends EventEmitter {
           (error) => categorizeError(error, "configuration validation"),
         );
 
-        // File cleanup - non-critical, log errors but continue
         this.logger.info("[CDPService] Cleaning up files before browser launch");
-        await executeOptional(
-          this.logger,
-          async () => {
-            await FileService.getInstance().cleanupFiles();
-            this.logger.info("[CDPService] Files cleaned successfully before launch");
-          },
-          (error) =>
-            new CleanupError(
-              error instanceof Error ? error.message : String(error),
-              CleanupType.PRE_LAUNCH_FILE_CLEANUP,
-              error,
-            ),
-        );
+        await FileService.getInstance().cleanupFiles();
+        abandon.signal.throwIfAborted();
 
         const { options, userAgent, userDataDir, fingerprint } = this.launchConfig;
         this.fingerprintData = fingerprint ?? null;
@@ -662,7 +1023,7 @@ export class CDPService extends EventEmitter {
               let fingerprintOptions: Partial<FingerprintGeneratorOptions> = {
                 devices: ["desktop"],
                 operatingSystems: ["linux"],
-                browsers: [{ name: "chrome", minVersion: 136 }],
+                browsers: [{ name: "chrome", minVersion: 146 }],
                 locales: ["en-US", "en"],
                 screen: {
                   minWidth: this.launchConfig!.dimensions?.width ?? 1920,
@@ -679,8 +1040,35 @@ export class CDPService extends EventEmitter {
                 };
               }
 
-              const fingerprintGen = new FingerprintGenerator(fingerprintOptions);
-              this.fingerprintData = fingerprintGen.getFingerprint();
+              // fingerprint-generator's bundled dataset lags the latest Chrome
+              // release, so a hardcoded newest-Chrome `minVersion` (and/or the
+              // tight `screen` box) can leave zero matching samples and make
+              // getFingerprint() throw deterministically. Prefer the strict
+              // options for best stealth, but relax progressively rather than
+              // hard-fail when the dataset cannot satisfy them.
+              const fallbackOptions: Array<Partial<FingerprintGeneratorOptions>> = [
+                fingerprintOptions,
+                { ...fingerprintOptions, browsers: [{ name: "chrome" }] },
+                { ...fingerprintOptions, browsers: [{ name: "chrome" }], screen: undefined },
+              ];
+              let fingerprintErr: unknown;
+              for (const options of fallbackOptions) {
+                try {
+                  this.fingerprintData = new FingerprintGenerator(options).getFingerprint();
+                  if (options !== fingerprintOptions) {
+                    this.logger.warn(
+                      { requested: fingerprintOptions, used: options },
+                      "[CDPService] Strict fingerprint constraints unsatisfiable in the bundled dataset; generated with relaxed constraints",
+                    );
+                  }
+                  break;
+                } catch (err) {
+                  fingerprintErr = err;
+                }
+              }
+              if (!this.fingerprintData) {
+                throw fingerprintErr;
+              }
             },
             (error) => {
               this.logger.error({ err: error }, "[CDPService] Error generating fingerprint");
@@ -722,8 +1110,7 @@ export class CDPService extends EventEmitter {
             // Check for session extensions passed from the API
             let sessionExtensionPaths: string[] = [];
             if (this.launchConfig!.extra?.orgExtensions?.paths) {
-              sessionExtensionPaths = this.launchConfig!.extra.orgExtensions
-                .paths as unknown as string[];
+              sessionExtensionPaths = this.launchConfig!.extra.orgExtensions.paths;
               this.logger.info(
                 `[CDPService] Found ${sessionExtensionPaths.length} session extension paths`,
               );
@@ -741,17 +1128,13 @@ export class CDPService extends EventEmitter {
         );
 
         let timezone = this.defaultTimezone;
-        if (config?.timezone) {
+        // The config describing this browser (including the default config used
+        // when none is passed) supplies the timezone, so launched and stored agree.
+        if (this.launchConfig?.timezone) {
           const validatedTimezone = await executeOptional(
             this.logger,
             async () => {
-              if (this.launchConfig?.skipFingerprintInjection) {
-                this.logger.info(
-                  `Skipping timezone validation as skipFingerprintInjection is enabled`,
-                );
-                return this.defaultTimezone;
-              }
-              const tz = await validateTimezone(this.logger, config.timezone!);
+              const tz = await validateTimezone(this.logger, this.launchConfig!.timezone!);
               this.logger.info(`Resolved and validated timezone: ${tz}`);
               return tz;
             },
@@ -767,17 +1150,23 @@ export class CDPService extends EventEmitter {
         const extensionArgs = extensionPaths.length
           ? [
               `--load-extension=${extensionPaths.join(",")}`,
-              `--disable-extensions-except=${extensionPaths.join(",")}`,
+              ...(options.runtimeExtensions
+                ? []
+                : [`--disable-extensions-except=${extensionPaths.join(",")}`]),
             ]
           : [];
+        this.loadedExtensionPaths = new Set(extensionPaths);
 
-        const shouldDisableSandbox = typeof process.getuid === "function" && process.getuid() === 0;
+        const shouldDisableSandbox =
+          env.DISABLE_CHROME_SANDBOX ||
+          (typeof process.getuid === "function" && process.getuid() === 0);
 
         const staticDefaultArgs = [
           "--remote-allow-origins=*",
           "--disable-dev-shm-usage",
           "--disable-gpu",
-          "--disable-features=TranslateUI,BlinkGenPropertyTrees,LinuxNonClientFrame,PermissionPromptSurvey,IsolateOrigins,site-per-process,TouchpadAndWheelScrollLatching,TrackingProtection3pcd,InterestFeedContentSuggestions,PrivacySandboxSettings4,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,CertificateTransparencyComponentUpdater,GlobalMediaControls,AudioServiceOutOfProcess,LazyFrameLoading,AvoidUnnecessaryBeforeUnloadCheckSync",
+          "--disable-features=TranslateUI,BlinkGenPropertyTrees,LinuxNonClientFrame,PermissionPromptSurvey,IsolateOrigins,site-per-process,TouchpadAndWheelScrollLatching,TrackingProtection3pcd,InterestFeedContentSuggestions,PrivacySandboxSettings4,AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,CertificateTransparencyComponentUpdater,GlobalMediaControls,AudioServiceOutOfProcess,AvoidUnnecessaryBeforeUnloadCheckSync,DisableLoadExtensionCommandLineSwitch,DisableDisableExtensionsExceptCommandLineSwitch" +
+            (options.disableFeatures ?? []).map((feature) => `,${feature}`).join(""),
           "--enable-features=Clipboard",
           "--no-default-browser-check",
           "--disable-sync",
@@ -795,8 +1184,6 @@ export class CDPService extends EventEmitter {
           "--disable-breakpad",
           "--disable-background-networking",
           "--disable-session-crashed-bubble",
-          "--disable-ipc-flooding-protection",
-          "--disable-popup-blocking",
           "--disable-prompt-on-repost",
           "--disable-domain-reliability",
           "--metrics-recording-only",
@@ -810,8 +1197,6 @@ export class CDPService extends EventEmitter {
 
         const headfulArgs = [
           "--ozone-platform=x11",
-          "--disable-renderer-backgrounding",
-          "--disable-backgrounding-occluded-windows",
           "--use-gl=swiftshader",
           "--in-process-gpu",
           "--enable-crashpad",
@@ -830,16 +1215,19 @@ export class CDPService extends EventEmitter {
         ];
 
         const dynamicArgs = [
-          this.launchConfig.dimensions ? "" : "--start-maximized",
+          this.browserEmulatesDevice() || this.launchConfig.dimensions ? "" : "--start-maximized",
           `--remote-debugging-address=${env.HOST}`,
           "--remote-debugging-port=9222",
-          `--window-size=${this.launchConfig.dimensions?.width ?? 1920},${
-            this.launchConfig.dimensions?.height ?? 1080
-          }`,
+          this.browserEmulatesDevice()
+            ? ""
+            : `--window-size=${this.launchConfig.dimensions?.width ?? 1920},${
+                this.launchConfig.dimensions?.height ?? 1080
+              }`,
           userAgent ? `--user-agent=${userAgent}` : "",
           this.launchConfig.options.proxyUrl
             ? `--proxy-server=${this.launchConfig.options.proxyUrl}`
             : "",
+          this.launchConfig.fullscreen === true ? "--kiosk" : "",
         ];
 
         const uniq = (xs: string[]) => Array.from(new Set(xs.filter(Boolean)));
@@ -853,13 +1241,18 @@ export class CDPService extends EventEmitter {
           ...(env.CHROME_ARGS || []),
         ]).filter((arg) => !env.FILTER_CHROME_ARGS.includes(arg));
 
+        const { runtimeExtensions, disableFeatures: _disableFeatures, ...launchOptions } = options;
         const finalLaunchOptions = {
-          ...options,
+          ...launchOptions,
           defaultViewport: null,
           args: launchArgs,
           executablePath: this.chromeExecPath,
-          ignoreDefaultArgs: ["--enable-automation"],
-          timeout: 0,
+          ignoreDefaultArgs: uniq([
+            ...AUTOMATION_DEFAULT_ARGS.filter((arg) => !launchArgs.includes(arg)),
+            ...env.FILTER_CHROME_ARGS,
+            ...(runtimeExtensions ? ["--disable-extensions"] : []),
+          ]),
+          timeout: LAUNCH_TIMEOUT_MS,
           env: {
             HOME: os.userInfo().homedir,
             TZ: timezone,
@@ -872,6 +1265,11 @@ export class CDPService extends EventEmitter {
         this.logger.info(`[CDPService] Launch Options:`);
         this.logger.info(JSON.stringify(finalLaunchOptions, null, 2));
 
+        if (userDataDir) {
+          await this.releaseProfileLock(userDataDir);
+          abandon.signal.throwIfAborted();
+        }
+
         if (userDataDir && this.launchConfig.userPreferences) {
           this.logger.info(`[CDPService] Setting up user preferences in ${userDataDir}`);
           await executeBestEffort(
@@ -881,8 +1279,10 @@ export class CDPService extends EventEmitter {
           );
         }
 
+        abandon.signal.throwIfAborted();
+
         // Browser process launch - most critical step
-        this.browserInstance = await executeCritical(
+        const browser = await executeCritical(
           async () =>
             (await tracer.startActiveSpan("CDPService.launchBrowser", async () => {
               return await puppeteer.launch(finalLaunchOptions);
@@ -894,6 +1294,16 @@ export class CDPService extends EventEmitter {
               error,
             ),
         );
+        if (abandon.signal.aborted) {
+          this.logger.warn(
+            "[CDPService] Closing browser launched after its launch attempt timed out",
+          );
+          await browser.close().catch(() => undefined);
+          browser.process()?.kill();
+          abandon.signal.throwIfAborted();
+        }
+        this.browserInstance = browser;
+        this.ownBrowserPid = browser.process()?.pid;
 
         // Plugin notifications - catch individual plugin errors
         await executeOptional(
@@ -960,7 +1370,7 @@ export class CDPService extends EventEmitter {
               downloadPath: downloadPath,
               eventsEnabled: true,
             });
-            await cdpSession.detach();
+            this.downloadSettings = cdpSession;
             this.logger.debug(
               `[CDPService] Download behavior configured with path: ${downloadPath}`,
             );
@@ -968,7 +1378,9 @@ export class CDPService extends EventEmitter {
           "Failed to configure download behavior",
         );
 
-        this.browserInstance.on("targetcreated", this.handleNewTarget.bind(this));
+        this.browserInstance.on("targetcreated", (target) => {
+          void this.setUpTarget(target);
+        });
         this.browserInstance.on("targetchanged", this.handleTargetChange.bind(this));
         this.browserInstance.on("targetdestroyed", (target) => {
           const targetId = (target as any)._targetId;
@@ -1015,13 +1427,23 @@ export class CDPService extends EventEmitter {
           this.logger.error({ err: error }, `[CDPService] Error attaching to existing targets`);
         }
 
-        await this.pluginManager.onBrowserReady(this.launchConfig);
+        if (!this.shuttingDown && this.browserInstance) {
+          await this.pluginManager.onBrowserReady(this.launchConfig);
+        } else {
+          this.logger.warn(
+            `[CDPService] Skipping onBrowserReady: shuttingDown=${
+              this.shuttingDown
+            }, browserInstance=${!!this.browserInstance}`,
+          );
+        }
 
         return this.browserInstance;
       })();
 
-      return (await Promise.race([launchProcess, launchTimeout])) as Browser;
+      return await Promise.race([launchProcess, launchTimeout]);
     } catch (error: unknown) {
+      if (policy && !preparingBrowser) throw error;
+      if (preparingBrowser) this.browsersRequiringRelaunch.add(preparingBrowser);
       const categorizedError =
         error instanceof BaseLaunchError ? error : categorizeError(error, "browser launch");
 
@@ -1037,6 +1459,9 @@ export class CDPService extends EventEmitter {
       );
 
       throw categorizedError;
+    } finally {
+      clearTimeout(timer);
+      if (policy) abandon.abort();
     }
   }
 
@@ -1082,6 +1507,7 @@ export class CDPService extends EventEmitter {
       head,
       {
         target: this.wsEndpoint,
+        changeOrigin: true,
       },
       (error) => {
         if (error) {
@@ -1117,13 +1543,16 @@ export class CDPService extends EventEmitter {
   }
 
   public async getCookies(): Promise<Protocol.Network.Cookie[]> {
-    if (!this.primaryPage) {
-      throw new Error("Primary page not initialized");
+    if (!this.browserInstance) {
+      throw new Error("Browser not initialized");
     }
-    const client = await this.primaryPage.createCDPSession();
-    const { cookies } = await client.send("Network.getAllCookies");
-    await client.detach();
-    return cookies;
+    const session = await this.browserInstance.target().createCDPSession();
+    try {
+      const { cookies } = await session.send("Storage.getCookies");
+      return cookies;
+    } finally {
+      await session.detach().catch(() => undefined);
+    }
   }
 
   public async getBrowserState(): Promise<SessionData> {
@@ -1138,105 +1567,52 @@ export class CDPService extends EventEmitter {
       return {};
     }
 
-    try {
-      this.logger.info(`[CDPService] Dumping session data from userDataDir: ${userDataDir}`);
+    this.logger.info(`[CDPService] Dumping session data from userDataDir: ${userDataDir}`);
 
-      // Run session data extraction and CDP storage extraction in parallel
-      const [cookieData, sessionData, storageData] = await Promise.all([
-        this.getCookies(),
-        this.chromeSessionService.getSessionData(userDataDir),
-        this.getExistingPageSessionData(),
-      ]);
-
-      // Merge storage data with session data
-      const result = {
-        cookies: cookieData,
-        localStorage: {
-          ...(sessionData.localStorage || {}),
-          ...(storageData.localStorage || {}),
-        },
-        sessionStorage: {
-          ...(sessionData.sessionStorage || {}),
-          ...(storageData.sessionStorage || {}),
-        },
-        indexedDB: {
-          ...(sessionData.indexedDB || {}),
-          ...(storageData.indexedDB || {}),
-        },
-      };
-
-      this.logger.info("[CDPService] Session data dumped successfully");
-      return result;
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.logger.error(`[CDPService] Error dumping session data: ${errorMessage}`);
-      return {};
-    }
+    return collectSessionData(
+      {
+        cookies: () => this.getCookies(),
+        disk: () => this.chromeSessionService.getSessionData(userDataDir),
+        pages: () => this.getExistingPageSessionData(),
+      },
+      this.logger,
+    );
   }
 
   /**
    * Extract all storage data (localStorage, sessionStorage, IndexedDB) for all open pages
    */
-  private async getExistingPageSessionData(): Promise<SessionData> {
+  private async getExistingPageSessionData(): Promise<PagesStorage> {
     if (!this.browserInstance || !this.primaryPage) {
-      return {};
+      return mergePageStorage([]);
     }
 
-    const result: SessionData = {
-      localStorage: {},
-      sessionStorage: {},
-      indexedDB: {},
-    };
+    const pages = await this.browserInstance.pages();
 
-    try {
-      const pages = await this.browserInstance.pages();
-
-      const validPages = pages.filter((page) => {
-        try {
-          const url = page.url();
-          return url && url.startsWith("http");
-        } catch (e) {
+    let crashedCount = 0;
+    const validPages = pages.filter((page) => {
+      try {
+        if (this.crashedPages.has(page)) {
+          crashedCount++;
           return false;
         }
-      });
-
-      this.logger.info(
-        `[CDPService] Processing ${validPages.length} valid pages out of ${pages.length} total for storage extraction`,
-      );
-
-      const results = await Promise.all(
-        validPages.map((page) => extractStorageForPage(page, this.logger)),
-      );
-
-      // Merge all results
-      for (const item of results) {
-        for (const domain in item.localStorage) {
-          result.localStorage![domain] = {
-            ...(result.localStorage![domain] || {}),
-            ...item.localStorage![domain],
-          };
-        }
-
-        for (const domain in item.sessionStorage) {
-          result.sessionStorage![domain] = {
-            ...(result.sessionStorage![domain] || {}),
-            ...item.sessionStorage![domain],
-          };
-        }
-
-        for (const domain in item.indexedDB) {
-          result.indexedDB![domain] = [
-            ...(result.indexedDB![domain] || []),
-            ...item.indexedDB![domain],
-          ];
-        }
+        const url = page.url();
+        return url && url.startsWith("http");
+      } catch (e) {
+        return false;
       }
+    });
 
-      return result;
-    } catch (error) {
-      this.logger.error(`[CDPService] Error extracting storage with CDP: ${error}`);
-      return result;
-    }
+    this.logger.info(
+      `[CDPService] Processing ${validPages.length} valid pages out of ${pages.length} total for storage extraction` +
+        (crashedCount > 0 ? ` (skipped ${crashedCount} crashed)` : ""),
+    );
+
+    const results = await Promise.all(
+      validPages.map((page) => extractStorageForPageWithTimeout(page, this.logger)),
+    );
+
+    return mergePageStorage(results, crashedCount);
   }
 
   public async getAllPages() {
@@ -1245,27 +1621,67 @@ export class CDPService extends EventEmitter {
 
   @traceable
   public async startNewSession(sessionConfig: BrowserLauncherOptions): Promise<Browser> {
-    this.currentSessionConfig = sessionConfig;
+    // Keep shutdown hooks bound to the outgoing browser. launchInternal assigns
+    // the incoming config only after teardown (or when reusing the browser), so
+    // incoming metadata cannot affect cleanup of the previous browser instance.
     this.trackedOrigins.clear(); // Clear tracked origins when starting a new session
 
-    return this.launch(sessionConfig);
+    // Recreate target instrumentation manager with session-specific options
+    this.targetInstrumentationManager = new TargetInstrumentationManager(
+      this.instrumentationLogger,
+      this.logger,
+      {
+        dangerouslyLogRequestDetails: sessionConfig.dangerouslyLogRequestDetails,
+        captureWorkerNetwork: sessionConfig.captureWorkerNetwork,
+      },
+      this.pluginManager.onTargetSession.bind(this.pluginManager),
+    );
+
+    // Notify plugins that a session is starting, before any launch/reuse work begins.
+    // This is the earliest point where session context (e.g. sessionId) is available.
+    await this.pluginManager.onSessionStart(sessionConfig);
+
+    try {
+      return await this.launch(sessionConfig);
+    } catch (error) {
+      // If launch fails, ensure we still notify plugins about session end to allow for proper cleanup
+      await this.pluginManager.onBeforeSessionEnd(sessionConfig);
+      await this.pluginManager.onSessionEnd(sessionConfig);
+      await this.pluginManager.onAfterSessionEnd(sessionConfig);
+      throw error;
+    }
   }
 
   @traceable
-  public async endSession(): Promise<void> {
+  public async endSession(reason: ShutdownReason = ShutdownReason.SESSION_END): Promise<void> {
     this.logger.info("Ending current session and resetting to default configuration.");
     const sessionConfig = this.currentSessionConfig!;
 
     this.sessionContext = await this.getBrowserState().catch(() => null);
 
-    await this.shutdown();
-    await this.pluginManager.onSessionEnd(sessionConfig);
-    this.currentSessionConfig = null;
-    this.sessionContext = null;
-    this.trackedOrigins.clear();
+    try {
+      await this.pluginManager.onBeforeSessionEnd(sessionConfig);
+      await this.shutdown(reason);
+      await this.pluginManager.onSessionEnd(sessionConfig);
+      this.currentSessionConfig = null;
+      this.sessionContext = null;
+      this.trackedOrigins.clear();
 
-    this.instrumentationLogger.resetContext();
+      this.instrumentationLogger.resetContext();
 
+      // Reset target instrumentation manager to clear session-specific options
+      // (e.g. dangerous logging flags) so they don't leak into the idle browser
+      this.targetInstrumentationManager = new TargetInstrumentationManager(
+        this.instrumentationLogger,
+        this.logger,
+        undefined,
+        this.pluginManager.onTargetSession.bind(this.pluginManager),
+      );
+    } finally {
+      await this.pluginManager.onAfterSessionEnd(sessionConfig);
+    }
+
+    // Relaunch the idle browser
     await this.launch(this.defaultLaunchConfig);
   }
 
@@ -1313,6 +1729,7 @@ export class CDPService extends EventEmitter {
       `[CDPService] Registered frame navigation handler for ${storageByOrigin.size} origins`,
     );
     page.on("framenavigated", (frame) => handleFrameNavigated(frame, storageByOrigin, this.logger));
+    await injectStorageOnNewDocument(page, storageByOrigin);
 
     page.browser().on("targetcreated", async (target) => {
       if (target.type() === "page") {
@@ -1322,6 +1739,7 @@ export class CDPService extends EventEmitter {
             newPage.on("framenavigated", (frame) =>
               handleFrameNavigated(frame, storageByOrigin, this.logger),
             );
+            await injectStorageOnNewDocument(newPage, storageByOrigin);
           }
         } catch (err) {
           this.logger.error(`[CDPService] Error adding framenavigated handler to new page: ${err}`);
@@ -1330,6 +1748,31 @@ export class CDPService extends EventEmitter {
     });
 
     this.logger.debug("[CDPService] Session context injection setup complete");
+  }
+
+  private applySessionSettings(page: Page): Promise<void> {
+    const existing = this.sessionPageSettings.get(page);
+    if (existing) return existing;
+    const setup = (async () => {
+      const injected =
+        !env.SKIP_FINGERPRINT_INJECTION && !this.launchConfig?.skipFingerprintInjection;
+      await Promise.all([
+        this.fingerprintData ? this.applyDeviceMetricsOverride(page) : undefined,
+        (async () => {
+          if (injected) await this.injectFingerprintSafely(page, this.fingerprintData);
+          await page.setExtraHTTPHeaders({
+            ...(injected ? filterHeaders(this.fingerprintData?.headers ?? {}) : {}),
+            ...env.DEFAULT_HEADERS,
+            ...this.launchConfig?.customHeaders,
+          });
+        })(),
+        this.reusePolicy?.preparePage?.(page, this.launchConfig!),
+      ]);
+      if (page.isClosed()) throw new Error("The session page closed during configuration");
+    })();
+    this.sessionPageSettings.set(page, setup);
+    void setup.catch(() => {});
+    return setup;
   }
 
   @traceable
@@ -1341,89 +1784,244 @@ export class CDPService extends EventEmitter {
 
     try {
       const { fingerprint, headers } = fingerprintData;
-      // TypeScript fix - access userAgent through navigator property
-      const userAgent = fingerprint.navigator.userAgent;
       const userAgentMetadata = fingerprint.navigator.userAgentData;
-      const { screen } = fingerprint;
+      const { isMobile, navigatorPlatform, uaPlatform, override } =
+        this.buildUserAgentOverride(fingerprintData);
 
-      await page.setUserAgent(userAgent);
-
-      const session = await page.createCDPSession();
-
-      try {
-        await session.send("Page.setDeviceMetricsOverride", {
-          screenHeight: screen.height,
-          screenWidth: screen.width,
-          width: screen.width,
-          height: screen.height,
-          viewport: {
-            width: screen.availWidth,
-            height: screen.availHeight,
-            scale: 1,
-            x: 0,
-            y: 0,
-          },
-          mobile: /phone|android|mobile/i.test(userAgent),
-          screenOrientation:
-            screen.height > screen.width
-              ? { angle: 0, type: "portraitPrimary" }
-              : { angle: 90, type: "landscapePrimary" },
-          deviceScaleFactor: screen.devicePixelRatio,
-        });
-
-        const injectedHeaders = filterHeaders(headers);
-
-        await page.setExtraHTTPHeaders(injectedHeaders);
-
-        await session.send("Emulation.setUserAgentOverride", {
-          userAgent: userAgent,
-          acceptLanguage: headers["accept-language"],
-          platform: fingerprint.navigator.platform || "Linux x86_64",
-          userAgentMetadata: {
-            brands:
-              userAgentMetadata.brands as unknown as Protocol.Emulation.UserAgentMetadata["brands"],
-            fullVersionList:
-              userAgentMetadata.fullVersionList as unknown as Protocol.Emulation.UserAgentMetadata["fullVersionList"],
-            fullVersion: userAgentMetadata.uaFullVersion,
-            platform: fingerprint.navigator.platform || "Linux x86_64",
-            platformVersion: userAgentMetadata.platformVersion || "",
-            architecture: userAgentMetadata.architecture || "x86",
-            model: userAgentMetadata.model || "",
-            mobile: userAgentMetadata.mobile as unknown as boolean,
-            bitness: userAgentMetadata.bitness || "64",
-            wow64: false, // wow64 property doesn't exist on UserAgentData, defaulting to false
-          },
-        });
-      } finally {
-        // Always detach the session when done
-        await session.detach().catch(() => {});
+      if (isMobile) {
+        await page.setUserAgent(override.userAgent, override.userAgentMetadata);
+      } else {
+        await page.setUserAgent(override.userAgent);
       }
 
-      await page.evaluateOnNewDocument(
-        loadFingerprintScript({
-          fixedPlatform: fingerprint.navigator.platform || "Linux x86_64",
-          fixedVendor: (fingerprint.videoCard as VideoCard | null)?.vendor,
-          fixedRenderer: (fingerprint.videoCard as VideoCard | null)?.renderer,
-          fixedDeviceMemory: fingerprint.navigator.deviceMemory || 8,
-          fixedHardwareConcurrency: fingerprint.navigator.hardwareConcurrency || 8,
-          fixedArchitecture: userAgentMetadata.architecture || "x86",
-          fixedBitness: userAgentMetadata.bitness || "64",
-          fixedModel: userAgentMetadata.model || "",
-          fixedPlatformVersion: userAgentMetadata.platformVersion || "15.0.0",
-          fixedUaFullVersion: userAgentMetadata.uaFullVersion || "131.0.6778.86",
-          fixedBrands:
-            userAgentMetadata.brands ||
-            ([] as unknown as Array<{
-              brand: string;
-              version: string;
-            }>),
-        }),
+      await this.withEmulationSession(
+        page,
+        this.launchConfig?.runtimeSettingsApplied || isMobile,
+        async (session) => {
+          await page.setExtraHTTPHeaders(filterHeaders(headers));
+          await session.send("Emulation.setUserAgentOverride", override);
+        },
       );
+
+      const script = loadFingerprintScript({
+        fixedPlatform: navigatorPlatform,
+        fixedUaPlatform: uaPlatform,
+        fixedMobile: Boolean(userAgentMetadata.mobile),
+        fixedVendor: (fingerprint.videoCard as VideoCard | null)?.vendor,
+        fixedRenderer: (fingerprint.videoCard as VideoCard | null)?.renderer,
+        fixedDeviceMemory: fingerprint.navigator.deviceMemory || 8,
+        fixedHardwareConcurrency: fingerprint.navigator.hardwareConcurrency || 8,
+        fixedArchitecture: userAgentMetadata.architecture ?? "x86",
+        fixedBitness: userAgentMetadata.bitness ?? "64",
+        fixedModel: userAgentMetadata.model ?? "",
+        fixedPlatformVersion: userAgentMetadata.platformVersion ?? "15.0.0",
+        fixedUaFullVersion: userAgentMetadata.uaFullVersion || "131.0.6778.86",
+        fixedBrands:
+          userAgentMetadata.brands ||
+          ([] as unknown as Array<{
+            brand: string;
+            version: string;
+          }>),
+      });
+      await page.evaluateOnNewDocument(script);
+      if (this.launchConfig?.runtimeSettingsApplied) {
+        await page.evaluate(script).catch((error) => {
+          if (!isFingerprintReinjectionRace(error)) throw error;
+          this.logger.debug({ err: error }, "[Fingerprint] Page navigated during injection");
+        });
+      }
     } catch (error) {
+      if (this.launchConfig?.runtimeSettingsApplied) throw error;
+      if (isTargetClosedError(error) || page.isClosed()) {
+        this.logger.debug({ err: error }, "[Fingerprint] Skipping injection; target closed");
+        return;
+      }
       this.logger.error({ error }, `[Fingerprint] Error injecting fingerprint safely`);
       const fingerprintInjector = new FingerprintInjector();
       // @ts-ignore - Ignore type mismatch between puppeteer versions
       await fingerprintInjector.attachFingerprintToPuppeteer(page, fingerprintData);
+    }
+  }
+
+  @traceable
+  private async applyDeviceMetricsOverride(page: Page): Promise<void> {
+    // Preserve each window's viewport when the browser supplies its metrics.
+    if (this.browserEmulatesDevice()) return;
+
+    const screen = this.fingerprintData?.fingerprint?.screen;
+    if (!screen) {
+      this.logger.warn(
+        "[CDPService] No fingerprint screen data available, skipping Page.setDeviceMetricsOverride",
+      );
+      return;
+    }
+
+    const isMobile = this.isMobileUserAgent(this.getUserAgent());
+    const { metrics, touch } = this.buildDeviceMetrics(screen, isMobile);
+    const persist = this.launchConfig?.runtimeSettingsApplied || isMobile;
+    await this.withEmulationSession(page, persist, async (session) => {
+      await session.send("Page.setDeviceMetricsOverride", metrics);
+      if (touch) {
+        await session.send("Emulation.setTouchEmulationEnabled", touch);
+      }
+    });
+  }
+
+  private queueMobileEmulation(target: Target): void {
+    if (this.browserEmulatesDevice()) return;
+    const fingerprintData = this.fingerprintData;
+    const session = (target as any)._session?.() as CDPSession | undefined;
+    if (!fingerprintData || !session) return;
+    const { screen, navigator } = fingerprintData.fingerprint;
+    if (!screen || !this.isMobileUserAgent(navigator.userAgent)) return;
+
+    const { metrics, touch } = this.buildDeviceMetrics(screen, true);
+    const sent = [
+      session.send("Page.setDeviceMetricsOverride", metrics),
+      ...(touch ? [session.send("Emulation.setTouchEmulationEnabled", touch)] : []),
+      ...(this.isFingerprintInjectionEnabled() && navigator.userAgentData
+        ? [
+            session.send(
+              "Emulation.setUserAgentOverride",
+              this.buildUserAgentOverride(fingerprintData).override,
+            ),
+          ]
+        : []),
+    ];
+    void Promise.all(sent).catch((err) => {
+      this.logger.debug({ err }, "[CDPService] Early mobile emulation did not apply");
+    });
+  }
+
+  private buildUserAgentOverride(fingerprintData: BrowserFingerprintWithHeaders) {
+    const { fingerprint, headers } = fingerprintData;
+    const userAgent = fingerprint.navigator.userAgent;
+    const userAgentMetadata = fingerprint.navigator.userAgentData;
+    const isMobile = this.isMobileUserAgent(userAgent);
+    const navigatorPlatform = fingerprint.navigator.platform || "Linux x86_64";
+    const uaPlatform = userAgentMetadata.platform || navigatorPlatform;
+    const acceptLanguage = headers["accept-language"]
+      ?.split(",")
+      .map((language) => language.split(";")[0].trim())
+      .filter(Boolean)
+      .join(",");
+    const override: Protocol.Emulation.SetUserAgentOverrideRequest & {
+      userAgentMetadata: Protocol.Emulation.UserAgentMetadata;
+    } = {
+      userAgent,
+      acceptLanguage,
+      platform: isMobile ? navigatorPlatform : uaPlatform,
+      userAgentMetadata: {
+        brands:
+          userAgentMetadata.brands as unknown as Protocol.Emulation.UserAgentMetadata["brands"],
+        fullVersionList:
+          userAgentMetadata.fullVersionList as unknown as Protocol.Emulation.UserAgentMetadata["fullVersionList"],
+        fullVersion: userAgentMetadata.uaFullVersion,
+        platform: uaPlatform,
+        platformVersion: userAgentMetadata.platformVersion ?? "",
+        architecture: userAgentMetadata.architecture ?? "x86",
+        model: userAgentMetadata.model ?? "",
+        mobile: userAgentMetadata.mobile as unknown as boolean,
+        bitness: userAgentMetadata.bitness ?? "64",
+        wow64: false, // wow64 property doesn't exist on UserAgentData, defaulting to false
+        ...(isMobile
+          ? ({ formFactors: [userAgentMetadata.mobile ? "Mobile" : "Desktop"] } as object)
+          : {}),
+      },
+    };
+    return { isMobile, navigatorPlatform, uaPlatform, override };
+  }
+
+  private buildDeviceMetrics(
+    screen: {
+      width: number;
+      height: number;
+      devicePixelRatio: number;
+      innerWidth?: number;
+      innerHeight?: number;
+    },
+    isMobile: boolean,
+  ): {
+    metrics: Protocol.Page.SetDeviceMetricsOverrideRequest;
+    touch: Protocol.Emulation.SetTouchEmulationEnabledRequest | null;
+  } {
+    const maxTouchPoints =
+      (this.fingerprintData?.fingerprint.navigator as { maxTouchPoints?: number } | undefined)
+        ?.maxTouchPoints ?? 1;
+    return {
+      metrics: {
+        screenWidth: screen.width,
+        screenHeight: screen.height,
+        width: screen.innerWidth || screen.width,
+        height: screen.innerHeight || screen.height,
+        mobile: isMobile,
+        screenOrientation:
+          screen.height > screen.width
+            ? { angle: 0, type: "portraitPrimary" }
+            : { angle: isMobile ? 90 : 0, type: "landscapePrimary" },
+        deviceScaleFactor: screen.devicePixelRatio,
+      },
+      touch: isMobile ? { enabled: true, maxTouchPoints } : null,
+    };
+  }
+
+  public browserEmulatesDevice(): boolean {
+    return this.launchConfig?.browserEmulatesDevice === true;
+  }
+
+  private isFingerprintInjectionEnabled(): boolean {
+    return !env.SKIP_FINGERPRINT_INJECTION && !this.launchConfig?.skipFingerprintInjection;
+  }
+
+  private isMobileUserAgent(userAgent: string | null | undefined): boolean {
+    return /phone|android|mobile/i.test(userAgent ?? "");
+  }
+
+  private async withEmulationSession(
+    page: Page,
+    persist: boolean,
+    apply: (session: CDPSession) => Promise<void>,
+  ): Promise<void> {
+    if (!persist) {
+      const session = await page.createCDPSession();
+      try {
+        await apply(session);
+      } finally {
+        await session.detach().catch(() => {});
+      }
+      return;
+    }
+
+    let session = this.emulationSessions.get(page);
+    if (!session) {
+      session = page.createCDPSession();
+      this.emulationSessions.set(page, session);
+      session.catch(() => this.emulationSessions.delete(page));
+    }
+    await apply(await session);
+  }
+
+  private async releaseProfileLock(userDataDir: string) {
+    try {
+      const result = await releaseStaleProfileLock(userDataDir, this.ownBrowserPid);
+      if (result.status === "cleared") {
+        this.logger.info(
+          `[CDPService] Removed stale profile lock left by PID ${result.pid} in ${userDataDir}`,
+        );
+      } else if (result.status === "stopped") {
+        this.logger.warn(
+          `[CDPService] Stopped Chrome PID ${result.pid} that was still holding ${userDataDir}`,
+        );
+      } else if (result.status === "skipped") {
+        this.logger.info(
+          `[CDPService] Left profile lock in ${userDataDir} as is: ${result.reason}`,
+        );
+      }
+    } catch (error) {
+      if (error instanceof ProfileInUseError) {
+        throw new ResourceError(error.message, ResourceType.PROFILE, false, error);
+      }
+      this.logger.warn(`[CDPService] Could not release profile lock in ${userDataDir}: ${error}`);
     }
   }
 

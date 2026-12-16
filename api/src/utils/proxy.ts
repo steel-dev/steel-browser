@@ -1,6 +1,6 @@
 import { env } from "../env.js";
 import { SessionService } from "../services/session.service.js";
-import { makePassthrough, PassthroughServer } from "./passthough-proxy.js";
+import { makePassthrough, PassthroughServer } from "./passthrough-proxy.js";
 import { Server } from "proxy-chain";
 
 export interface IProxyServer {
@@ -65,5 +65,13 @@ export class ProxyServer extends Server implements IProxyServer {
   async listen(): Promise<void> {
     await super.listen();
     this.url = `http://127.0.0.1:${this.port}`;
+  }
+
+  async close(force = false): Promise<void> {
+    const socketsClosed = [...this.connections.values()].map(
+      (socket) => new Promise<void>((resolve) => socket.once("close", () => resolve())),
+    );
+    await super.close(force);
+    await Promise.all(socketsClosed);
   }
 }

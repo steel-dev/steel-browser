@@ -1,6 +1,6 @@
 {
   "name": "steel-browser",
-  "version": "0.5.0",
+  "version": "0.5.6",
   "private": true,
   "license": "Apache-2.0",
   "author": "",
@@ -13,28 +13,30 @@
   "scripts": {
     "build": "npm run build -w api -w ui",
     "dev": "concurrently \"npm run dev -w api\" \"npm run dev -w ui\"",
+    "test": "npm run test -w api",
     "prepare": "husky"
   },
   "devDependencies": {
-    "@commitlint/cli": "^19.7.1",
-    "@commitlint/config-conventional": "^19.7.1",
     "@types/archiver": "^6.0.3",
-    "@types/turndown": "^5.0.5",
     "concurrently": "^8.2.0",
+    "lint-staged": "^16.4.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   },
+  "lint-staged": {
+    "api/src/**/*.ts": "prettier --write",
+    "ui/src/**/*.{ts,tsx,css}": "prettier --write"
+  },
   "engines": {
-    "node": ">=22"
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "dependencies": {
-    "@joplin/turndown-plugin-gfm": "^1.0.62",
-    "@types/lodash-es": "^4.17.12",
-    "fastify": "^5.2.1",
-    "husky": "^9.1.7",
-    "lodash-es": "^4.17.21"
+    "fastify": "^5.12.8",
+    "husky": "^9.1.7"
   },
   "overrides": {
-    "tar-fs": ">=3.1.1"
+    "tar-fs": ">=3.1.1",
+    "tar": "^7.5.22",
+    "basic-ftp": "^6.2.4"
   }
 }

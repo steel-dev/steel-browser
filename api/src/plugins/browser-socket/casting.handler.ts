@@ -14,6 +14,7 @@ import {
   PageInfo,
 } from "../../types/casting.js";
 import { getPageFavicon, getPageTitle, navigatePage } from "../../utils/casting.js";
+import { CastFormat, subscribeToScreencast } from "./page-screencast.js";
 
 export async function handleCastSession(
   request: IncomingMessage,
@@ -32,7 +33,7 @@ export async function handleCastSession(
   }
 
   const session = await sessionService.activeSession;
-  if (!session) {
+  if (!session || session.id !== id) {
     console.error(`Cast Session ${id} not found`);
     socket.destroy();
     return;
@@ -45,16 +46,17 @@ export async function handleCastSession(
   const tabDiscoveryMode =
     queryParams.get("tabInfo") === "true" || (!requestedPageId && !requestedPageIndex);
 
-  const { height, width } = (session.dimensions as { width: number; height: number }) ?? {
-    width: 1920,
-    height: 1080,
-  };
+  const isMobile = session.deviceConfig?.device === "mobile";
+  const defaultDimensions = isMobile ? { width: 508, height: 1074 } : { width: 1920, height: 1080 };
+  const { height, width } =
+    (session.dimensions as { width: number; height: number }) ?? defaultDimensions;
 
   wss.handleUpgrade(request, socket, head, async (ws) => {
     let browser: Browser | null = null;
     let targetPage: Page | null = null;
     let targetClient: CDPSession | null = null;
     let targetPageId: string | null = null;
+    let unsubscribeScreencast: (() => void) | null = null;
 
     const activePages = new Map<string, Page>();
 
@@ -66,20 +68,17 @@ export async function handleCastSession(
         heartbeatInterval = null;
       }
 
+      if (unsubscribeScreencast) {
+        unsubscribeScreencast();
+        unsubscribeScreencast = null;
+      }
+
       if (targetPage) {
         targetPage.removeAllListeners("framenavigated");
       }
 
-      // Clean up screencast
       if (targetClient) {
         try {
-          targetClient.send("Page.stopScreencast").catch((err) => {
-            // Ignore errors about closed targets
-            if (!err.message?.includes("Target closed")) {
-              console.error("Error stopping screencast:", err);
-            }
-          });
-
           targetClient.detach().catch((err) => {
             // Ignore errors about closed targets
             if (!err.message?.includes("Target closed")) {
@@ -115,9 +114,12 @@ export async function handleCastSession(
       }
     };
 
+    let tabListVersion = 0;
+
     const sendTabList = async () => {
       try {
         if (ws.readyState !== WebSocket.OPEN || !tabDiscoveryMode) return;
+        const version = ++tabListVersion;
 
         const tabList: PageInfo[] = [];
 
@@ -129,6 +131,8 @@ export async function handleCastSession(
             favicon: await getPageFavicon(page),
           });
         }
+
+        if (version !== tabListVersion) return;
 
         ws.send(
           JSON.stringify({
@@ -182,6 +186,10 @@ export async function handleCastSession(
         socket.destroy();
         return;
       }
+
+      browser.once("disconnected", () => {
+        if (ws.readyState === WebSocket.OPEN) ws.close();
+      });
 
       const pages = await browser.pages();
 
@@ -268,6 +276,7 @@ export async function handleCastSession(
               requestedPageId ? `pageId=${requestedPageId}` : `pageIndex=${requestedPageIndex}`
             }`,
           );
+          handleSessionCleanup();
           socket.destroy();
           return;
         }
@@ -277,7 +286,6 @@ export async function handleCastSession(
 
         await targetPage.bringToFront();
 
-        // Setup screencast for the target page
         targetClient = await targetPage.target().createCDPSession();
 
         ws.on("message", async (message) => {
@@ -378,50 +386,24 @@ export async function handleCastSession(
           }
         });
 
-        // Setup device metrics and start screencast
-        await targetClient.send("Page.setDeviceMetricsOverride", {
-          screenHeight: height,
-          screenWidth: width,
-          width,
-          height,
-          mobile: false,
-          screenOrientation: { angle: 90, type: "landscapePrimary" },
-          deviceScaleFactor: 1,
-        });
+        const format: CastFormat = queryParams.get("format") === "binary" ? "binary" : "json";
+        unsubscribeScreencast = await subscribeToScreencast(
+          targetPageId,
+          {
+            width,
+            height,
+            isMobile,
+            keepsPageMetrics: isMobile && sessionService.browserEmulatesDevice(),
+          },
+          ws,
+          format,
+          targetPage,
+        );
 
-        await targetClient.send("Page.startScreencast", {
-          format: "jpeg",
-          quality: 75,
-          maxWidth: width,
-          maxHeight: height,
-        });
-
-        // Handle screencast frames
-        targetClient.on("Page.screencastFrame", async ({ data, sessionId }) => {
-          try {
-            // Acknowledge the frame right away to free up memory
-            await targetClient?.send("Page.screencastFrameAck", { sessionId });
-
-            if (ws.readyState === WebSocket.OPEN) {
-              // Get page metadata
-              const title = await getPageTitle(targetPage!);
-              const favicon = await getPageFavicon(targetPage!);
-
-              // Send frame data
-              ws.send(
-                JSON.stringify({
-                  pageId: targetPageId,
-                  url: targetPage?.url(),
-                  title,
-                  favicon,
-                  data,
-                }),
-              );
-            }
-          } catch (err) {
-            console.error("Error in Page.screencastFrame handler:", err);
-          }
-        });
+        if (ws.readyState !== WebSocket.OPEN) {
+          handleSessionCleanup();
+          return;
+        }
 
         // Cleanup when target is destroyed
         browser.on("targetdestroyed", async (target) => {

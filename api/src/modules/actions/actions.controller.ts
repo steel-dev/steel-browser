@@ -9,18 +9,76 @@ import { IProxyServer } from "../../utils/proxy.js";
 import {
   cleanHtml,
   getDefuddleContent,
-  htmlToMarkdown,
-  transformHtml,
+  isJsonContentType,
+  jsonToMarkdown,
+  stripBase64Images,
 } from "../../utils/scrape/index.js";
 import { normalizeUrl } from "../../utils/url.js";
 import { PDFRequest, ScrapeRequest, ScreenshotRequest, SearchRequest } from "./actions.schema.js";
 import { DefuddleResponse } from "defuddle";
-import pdf2html from "pdf2html";
-import {
-  buildHtmlLikeMetadataFromPdf,
-  extractLinksFromConvertedHtml,
-} from "../../utils/scrape/pdfToHtml.js";
+import { fetchPdf } from "../../utils/scrape/fetchPdf.js";
+import type { PdfConversion } from "../../utils/scrape/pdfToHtml.js";
 import { safeGoto } from "../../utils/scrape/safeGoTo.js";
+
+export const PRIMARY_PAGE_RESET_TIMEOUT_MS = 5_000;
+export const PAGE_SETUP_TIMEOUT_MS = 3_000;
+export const PAGE_LOAD_TIMEOUT_MS = 30_000;
+
+async function closeEphemeralContext(context: BrowserContext | null): Promise<void> {
+  if (!context) return;
+  await context.close().catch(() => {});
+}
+
+function pageProxyUrl(
+  sessionService: SessionService,
+  proxy: IProxyServer | null,
+): string | undefined {
+  return proxy?.url ?? sessionService.activeSession?.proxyServer?.url;
+}
+
+export function pageLoadTimeLeft(navigationMs: number): number {
+  return Math.max(1, PAGE_LOAD_TIMEOUT_MS - navigationMs);
+}
+
+async function settleWithin(
+  work: Promise<unknown>,
+  timeoutMs: number,
+  onTimeout?: () => void,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      resolve();
+    }, timeoutMs);
+  });
+  await Promise.race([work.then(noop, noop), timeout]);
+  clearTimeout(timer);
+}
+
+function noop() {}
+
+export async function resetPrimaryPage(browserService: CDPService): Promise<void> {
+  const abandon = new AbortController();
+  await settleWithin(
+    browserService.refreshPrimaryPage(abandon.signal),
+    PRIMARY_PAGE_RESET_TIMEOUT_MS,
+    () => abandon.abort(),
+  );
+}
+
+export async function waitForPageSetup(browserService: CDPService, page: Page): Promise<void> {
+  const requiresSetup = browserService.getLaunchConfig()?.runtimeSettingsApplied;
+  const setup = browserService.waitForPageSetup(page);
+  let timedOut = false;
+  await settleWithin(setup, PAGE_SETUP_TIMEOUT_MS, () => {
+    timedOut = true;
+  });
+  if (requiresSetup) {
+    if (timedOut) throw new Error("Timed out configuring the session page");
+    await setup;
+  }
+}
 
 export const handleScrape = async (
   sessionService: SessionService,
@@ -30,7 +88,8 @@ export const handleScrape = async (
 ) => {
   const startTime = Date.now();
   let times: Record<string, number> = {};
-  const { url, format, screenshot, pdf, proxyUrl, logUrl, delay } = request.body;
+  const { url, format, screenshot, pdf, proxyUrl, logUrl, delay, removeBase64Images } =
+    request.body;
 
   let proxy: IProxyServer | null = null;
   let context: BrowserContext | null = null;
@@ -45,15 +104,12 @@ export const handleScrape = async (
     let page: Page;
     let response: HTTPResponse | null = null;
     let pdfResponse: HTTPResponse | null = null;
-    let isPdfNavigation = false;
 
     if (!browserService.isRunning()) {
       await browserService.launch();
     }
 
     if (proxy) {
-      // If a proxy is used, we proceed with browser navigation; implementing proxy-aware Node fetch
-      // would require an HTTP agent and is outside current scope.
       context = await browserService.createBrowserContext(proxy.url);
       page = await context.newPage();
       times.proxyPageTime = Date.now() - startTime - times.proxyTime;
@@ -61,6 +117,7 @@ export const handleScrape = async (
       page = await browserService.getPrimaryPage();
       times.pageTime = Date.now() - startTime - times.proxyTime;
     }
+    await waitForPageSetup(browserService, page);
 
     // PDF retrieval will use node fetch with session cookies; removed CDP tracking
 
@@ -72,12 +129,14 @@ export const handleScrape = async (
       }
     }
 
+    const navigationStart = Date.now();
     const safeResponse = normalizedUrl
       ? await safeGoto(page, normalizedUrl, {
-          timeout: 30000,
+          timeout: PAGE_LOAD_TIMEOUT_MS,
           waitUntil: "domcontentloaded",
         })
       : { response: null, isPdf: false, pdfResponse: null };
+    const navigationMs = Date.now() - navigationStart;
 
     response = safeResponse.response !== null ? safeResponse.response : safeResponse.pdfResponse;
     pdfResponse = safeResponse.pdfResponse;
@@ -88,6 +147,7 @@ export const handleScrape = async (
     }
 
     const contentType = response?.headers()["content-type"]?.toLowerCase() || "";
+    const isJson = isJsonContentType(contentType);
 
     let scrapeResponse: Record<string, any> = {};
     let htmlContent = "";
@@ -95,51 +155,54 @@ export const handleScrape = async (
     let readabilityContent: DefuddleResponse;
 
     if (isPdf || contentType.includes("application/pdf")) {
-      // Node fetch using session cookies (same browser auth state)
       const targetUrl = normalizedUrl || url!;
-      const cookies = await page.cookies(targetUrl);
-      const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-      const fetchHeaders: Record<string, string> = {};
-      if (cookieHeader) fetchHeaders["Cookie"] = cookieHeader;
-      if (!fetchHeaders["Referer"]) {
-        const u = new URL(targetUrl);
-        fetchHeaders["Referer"] = u.origin + "/";
-      }
-      const nodeRes = await fetch(targetUrl, {
-        method: "GET",
-        redirect: "follow",
-        headers: fetchHeaders,
+      const downloadStart = Date.now();
+      const download = await fetchPdf(page, (pdfResponse ?? response)?.url() || targetUrl, {
+        proxyUrl: pageProxyUrl(sessionService, proxy),
+        timeoutMs: pageLoadTimeLeft(navigationMs),
       });
-      const nodeCT = (nodeRes.headers.get("content-type") || "").toLowerCase();
-      if (!nodeRes.ok || !nodeCT.includes("application/pdf")) {
-        throw new Error(`Expected PDF; got status ${nodeRes.status} content-type ${nodeCT}`);
-      }
-      const arrBuf = await nodeRes.arrayBuffer();
-      const pdfBuffer = Buffer.from(arrBuf);
+      times.pdfDownloadTime = Date.now() - downloadStart;
+      const pdfBuffer = download.buffer;
 
+      const { buildHtmlLikeMetadataFromPdf, convertPdfWithMupdf } = await import(
+        "../../utils/scrape/pdfToHtml.js"
+      );
       const convertStart = Date.now();
-      htmlContent = await pdf2html.html(pdfBuffer);
-      times.pdfHtmlConvertTime = Date.now() - convertStart;
+      let conversion: PdfConversion | undefined;
+      try {
+        conversion = convertPdfWithMupdf(pdfBuffer);
+      } finally {
+        times.pdfHtmlConvertTime = Date.now() - convertStart;
+        request.log.info(
+          {
+            pdfDownloadMs: times.pdfDownloadTime,
+            pdfConversionMs: times.pdfHtmlConvertTime,
+            pdfBytes: pdfBuffer.length,
+            pdfConverted: conversion !== undefined,
+            statusCode: download.status,
+            contentType: download.contentType,
+          },
+          "Scrape PDF phases",
+        );
+      }
+      const { html, links, meta } = conversion;
+      htmlContent = html;
 
-      const metaStart = Date.now();
-      const pdfMeta = await pdf2html.meta(pdfBuffer);
-      times.pdfMetaTime = Date.now() - metaStart;
-
-      const htmlMeta = buildHtmlLikeMetadataFromPdf(pdfMeta, {
+      const htmlMeta = buildHtmlLikeMetadataFromPdf(meta, {
         urlSource: targetUrl,
-        statusCode: nodeRes.status,
+        statusCode: download.status,
         htmlForFallback: htmlContent,
       });
 
-      const htmlLinks = extractLinksFromConvertedHtml(htmlContent);
+      const htmlLinks = links;
 
       scrapeResponse = {
         content: {},
         metadata: {
           ...htmlMeta,
-          statusCode: nodeRes.status,
-          headers: Object.fromEntries(nodeRes.headers.entries()),
-          originalContentType: nodeCT,
+          statusCode: download.status,
+          headers: download.headers,
+          originalContentType: download.contentType,
           pdfAcquisition: "node-fetch-with-cookies",
         },
         links: htmlLinks,
@@ -147,6 +210,37 @@ export const handleScrape = async (
 
       if (pdf) {
         scrapeResponse.pdf = pdfBuffer.toString("base64");
+      }
+    } else if (isJson) {
+      let rawJson = "";
+      try {
+        rawJson = (await response?.text()) ?? "";
+      } catch {
+        rawJson = "";
+      }
+      htmlContent = rawJson;
+
+      const [base64Screenshot, pdfBuffer] = await Promise.all([
+        screenshot ? page.screenshot({ encoding: "base64", type: "jpeg", quality: 100 }) : null,
+        pdf ? page.pdf() : null,
+      ]);
+
+      scrapeResponse = {
+        content: {},
+        metadata: {
+          urlSource: normalizedUrl || url,
+          timestamp: new Date().toISOString(),
+          originalContentType: contentType,
+          statusCode: response?.status() ?? 200,
+        },
+        links: [],
+      };
+
+      if (base64Screenshot) {
+        scrapeResponse.screenshot = base64Screenshot;
+      }
+      if (pdfBuffer) {
+        scrapeResponse.pdf = Buffer.from(pdfBuffer).toString("base64");
       }
     } else {
       // Regular HTML flow
@@ -179,14 +273,14 @@ export const handleScrape = async (
           };
 
           return {
-            html: document.documentElement.outerHTML,
+            html: document.documentElement?.outerHTML ?? "",
             links: [...document.links].map((l) => ({
               url: l.href,
               text: l.textContent?.trim() || "",
             })),
             metadata: {
               title: document.title,
-              language: document.documentElement.lang,
+              language: document.documentElement?.lang,
               urlSource: window.location.href,
               timestamp: new Date().toISOString(),
 
@@ -239,9 +333,9 @@ export const handleScrape = async (
       const needsReadability =
         format.includes(ScrapeFormat.READABILITY) || format.includes(ScrapeFormat.MARKDOWN);
 
-      if (needsCleanedHtml) {
+      if (needsCleanedHtml && !isJson) {
         const cleanHtmlStart = Date.now();
-        cleanedHtml = cleanHtml(htmlContent);
+        cleanedHtml = await cleanHtml(htmlContent);
         times.cleanedHtmlTime = Date.now() - cleanHtmlStart;
 
         if (format.includes(ScrapeFormat.CLEANED_HTML)) {
@@ -249,12 +343,16 @@ export const handleScrape = async (
         }
       }
 
-      if (needsReadability) {
+      if (needsReadability && !isJson) {
         const readabilityStart = Date.now();
-        readabilityContent = await getDefuddleContent(
-          transformHtml(htmlContent, normalizedUrl || url),
-        );
+        readabilityContent = await getDefuddleContent(htmlContent, normalizedUrl || url);
         times.readabilityTime = Date.now() - readabilityStart;
+
+        scrapeResponse.metadata.author =
+          scrapeResponse.metadata.author || readabilityContent.author || null;
+        scrapeResponse.metadata.publishedTime =
+          scrapeResponse.metadata.publishedTime || readabilityContent.published || null;
+        scrapeResponse.metadata.wordCount = readabilityContent.wordCount;
 
         if (format.includes(ScrapeFormat.READABILITY)) {
           scrapeResponse.content.readability = readabilityContent.content;
@@ -263,7 +361,15 @@ export const handleScrape = async (
 
       if (format.includes(ScrapeFormat.MARKDOWN)) {
         const markdownStart = Date.now();
-        scrapeResponse.content.markdown = await htmlToMarkdown(readabilityContent!.content);
+        if (isJson) {
+          scrapeResponse.content.markdown = jsonToMarkdown(htmlContent);
+        } else {
+          let markdown = readabilityContent!.contentMarkdown ?? "";
+          if (removeBase64Images) {
+            markdown = stripBase64Images(markdown);
+          }
+          scrapeResponse.content.markdown = markdown;
+        }
         times.markdownTime = Date.now() - markdownStart;
       }
     } else {
@@ -284,14 +390,12 @@ export const handleScrape = async (
       await updateLog(logUrl, { times, response: { browserError: error } });
     }
 
-    if (url) {
-      await browserService.refreshPrimaryPage();
+    if (url && !proxyUrl) {
+      await resetPrimaryPage(browserService);
     }
     return reply.code(500).send({ message: error });
   } finally {
-    if (context) {
-      await context.close().catch(() => {});
-    }
+    await closeEphemeralContext(context);
     if (proxy) {
       await proxy.close(true).catch(() => {});
     }
@@ -334,6 +438,7 @@ export const handleSearch = async (
       page = await browserService.getPrimaryPage();
       times.pageTime = Date.now() - startTime - times.proxyTime;
     }
+    await waitForPageSetup(browserService, page);
 
     await page.evaluate(() => {
       (window as any).__name = (func: Function) => func;
@@ -402,9 +507,7 @@ export const handleSearch = async (
 
     return reply.code(500).send({ message: error });
   } finally {
-    if (context) {
-      await context.close().catch(() => {});
-    }
+    await closeEphemeralContext(context);
     if (proxy) {
       await proxy.close(true).catch(() => {});
     }
@@ -446,13 +549,27 @@ export const handleScreenshot = async (
       page = await browserService.getPrimaryPage();
       times.pageTime = Date.now() - startTime;
     }
+    await waitForPageSetup(browserService, page);
+
+    let pdfDocument: Buffer | null = null;
 
     if (url) {
       const normalizedUrl = normalizeUrl(url);
       if (!normalizedUrl) {
         throw new Error(`Invalid URL: ${url}`);
       }
-      await page.goto(normalizedUrl, { timeout: 30000, waitUntil: "domcontentloaded" });
+      const navigationStart = Date.now();
+      const navigation = await safeGoto(page, normalizedUrl, {
+        timeout: PAGE_LOAD_TIMEOUT_MS,
+        waitUntil: "domcontentloaded",
+      });
+      if (navigation.isPdf) {
+        const download = await fetchPdf(page, navigation.pdfResponse?.url() || normalizedUrl, {
+          proxyUrl: pageProxyUrl(sessionService, proxy),
+          timeoutMs: pageLoadTimeLeft(Date.now() - navigationStart),
+        });
+        pdfDocument = download.buffer;
+      }
       times.pageLoadTime = Date.now() - times.pageTime - times.proxyTime - startTime;
     }
 
@@ -460,7 +577,9 @@ export const handleScreenshot = async (
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
 
-    const screenshot = await page.screenshot({ fullPage, type: "jpeg", quality: 100 });
+    const screenshot = pdfDocument
+      ? (await import("../../utils/scrape/pdfToImage.js")).renderPdfFirstPageAsJpeg(pdfDocument)
+      : await page.screenshot({ fullPage, type: "jpeg", quality: 100 });
     times.screenshotTime =
       Date.now() - times.pageLoadTime - times.pageTime - times.proxyTime - startTime;
 
@@ -476,15 +595,13 @@ export const handleScreenshot = async (
       await updateLog(logUrl, { times, response: { browserError: error } });
     }
 
-    if (url) {
-      await browserService.refreshPrimaryPage();
+    if (url && !proxyUrl) {
+      await resetPrimaryPage(browserService);
     }
 
     return reply.code(500).send({ message: error });
   } finally {
-    if (context) {
-      await context.close().catch(() => {});
-    }
+    await closeEphemeralContext(context);
     if (proxy) {
       await proxy.close(true).catch(() => {});
     }
@@ -526,13 +643,27 @@ export const handlePDF = async (
       page = await browserService.getPrimaryPage();
       times.pageTime = Date.now() - startTime;
     }
+    await waitForPageSetup(browserService, page);
+
+    let pdfDocument: Buffer | null = null;
 
     if (url) {
       const normalizedUrl = normalizeUrl(url);
       if (!normalizedUrl) {
         throw new Error(`Invalid URL: ${url}`);
       }
-      await page.goto(normalizedUrl, { timeout: 30000, waitUntil: "domcontentloaded" });
+      const navigationStart = Date.now();
+      const navigation = await safeGoto(page, normalizedUrl, {
+        timeout: PAGE_LOAD_TIMEOUT_MS,
+        waitUntil: "domcontentloaded",
+      });
+      if (navigation.isPdf) {
+        const download = await fetchPdf(page, navigation.pdfResponse?.url() || normalizedUrl, {
+          proxyUrl: pageProxyUrl(sessionService, proxy),
+          timeoutMs: pageLoadTimeLeft(Date.now() - navigationStart),
+        });
+        pdfDocument = download.buffer;
+      }
       times.pageLoadTime = Date.now() - times.pageTime - times.proxyTime - startTime;
     }
 
@@ -540,7 +671,7 @@ export const handlePDF = async (
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
 
-    const pdf = await page.pdf();
+    const pdf = pdfDocument ?? (await page.pdf());
     times.pdfTime = Date.now() - times.pageLoadTime - times.pageTime - times.proxyTime - startTime;
 
     if (logUrl) {
@@ -555,15 +686,13 @@ export const handlePDF = async (
       await updateLog(logUrl, { times, response: { browserError: error } });
     }
 
-    if (url) {
-      await browserService.refreshPrimaryPage();
+    if (url && !proxyUrl) {
+      await resetPrimaryPage(browserService);
     }
 
     return reply.code(500).send({ message: error });
   } finally {
-    if (context) {
-      await context.close().catch(() => {});
-    }
+    await closeEphemeralContext(context);
     if (proxy) {
       await proxy.close(true).catch(() => {});
     }

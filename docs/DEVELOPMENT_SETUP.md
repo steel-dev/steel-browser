@@ -13,7 +13,7 @@ This guide provides comprehensive instructions for setting up a Steel Browser de
 
 ### Required Software
 
-#### 1. Node.js (Version 22+)
+#### 1. Node.js (22.22.2+, 24.15+, or 26+)
 
 **Linux/macOS:**
 ```bash
@@ -35,7 +35,7 @@ brew install node@22
 **Windows:**
 ```powershell
 # Using Chocolatey
-choco install nodejs --version=22.0.0
+choco install nodejs --version=22.23.4
 
 # Or download from https://nodejs.org/
 ```
@@ -181,13 +181,13 @@ npm start
 
 ```bash
 # Start development environment
-docker-compose -f docker-compose.dev.yml up --build
+docker compose -f docker-compose.dev.yml up --build
 
 # Or in detached mode
-docker-compose -f docker-compose.dev.yml up -d --build
+docker compose -f docker-compose.dev.yml up -d --build
 
 # View logs
-docker-compose -f docker-compose.dev.yml logs -f
+docker compose -f docker-compose.dev.yml logs -f
 ```
 
 ### 2. Individual Container Setup
@@ -210,10 +210,10 @@ docker run -p 5173:80 steel-browser-ui
 
 ### Environment Variables
 
-Create a `.env` file in the root directory:
+The API reads `api/.env` when you run it locally. Copy [`api/.env.example`](../api/.env.example) to `api/.env` and adjust it. For example:
 
 ```bash
-# .env
+# api/.env
 NODE_ENV=development
 HOST=0.0.0.0
 PORT=3000
@@ -222,16 +222,14 @@ CDP_REDIRECT_PORT=9223
 # Chrome Configuration
 CHROME_HEADLESS=false  # Set to true for headless mode
 CHROME_EXECUTABLE_PATH=/usr/bin/google-chrome  # Adjust path as needed
-ENABLE_CDP_LOGGING=true
 ENABLE_VERBOSE_LOGGING=true
 
 # Development Features
 DEBUG_CHROME_PROCESS=false
 LOG_CUSTOM_EMIT_EVENTS=true
-
-# UI Configuration
-API_URL=http://localhost:3000
 ```
+
+The UI dev server proxies `/api` and `/ws` to `http://localhost:3000`, so the UI needs no `.env`. Docker Compose reads the root `.env` instead. Copy [`.env.example`](../.env.example) to `.env` to set `DOMAIN`, `CDP_DOMAIN`, and `API_URL` there.
 
 ### Chrome Configuration
 
@@ -279,9 +277,7 @@ export FILTER_CHROME_ARGS="--disable-dev-shm-usage"
 # Install VS Code extensions
 code --install-extension ms-typescript.typescript
 code --install-extension esbenp.prettier-vscode
-code --install-extension bradlc.vscode-tailwindcss
 code --install-extension ms-vscode.vscode-typescript-next
-code --install-extension ms-vscode.vscode-eslint
 ```
 
 #### Settings Configuration
@@ -293,9 +289,6 @@ Create `.vscode/settings.json`:
   "typescript.preferences.importModuleSpecifier": "relative",
   "editor.formatOnSave": true,
   "editor.defaultFormatter": "esbenp.prettier-vscode",
-  "editor.codeActionsOnSave": {
-    "source.fixAll.eslint": true
-  },
   "typescript.preferences.includePackageJsonAutoImports": "on",
   "files.exclude": {
     "**/node_modules": true,
@@ -405,11 +398,10 @@ npx playwright test --ui
 ```bash
 # Format code
 npm run pretty -w api
-npm run lint -w ui
 
 # Check types
 npm run type-check -w api
-npm run type-check -w ui
+npm run typecheck -w ui
 
 # Pre-commit hooks (automatically set up with Husky)
 npm run prepare
@@ -463,7 +455,7 @@ npm run dev
 
 # 5. Run quality checks
 npm run pretty -w api
-npm run lint -w ui
+npm run typecheck -w ui
 npm run build
 
 # 6. Commit changes

@@ -1,4 +1,4 @@
-ARG NODE_VERSION=22.13.0
+ARG NODE_VERSION=22.23.4
 
 FROM node:${NODE_VERSION}-slim AS base
 
@@ -75,10 +75,10 @@ RUN apt-get update && \
     xvfb \
     curl \
     unzip \
-    default-jre \
     dbus \
     dbus-x11 \
     procps \
+    tini \
     x11-xserver-utils
 
 # Install Chrome and ChromeDriver
@@ -95,6 +95,10 @@ RUN apt-get update && \
     && rm -rf /var/lib/apt/lists/* \
     && rm -rf /var/cache/apt/*
 
+RUN mkdir -p /etc/chromium/policies/managed /etc/opt/chrome/policies/managed \
+    && echo '{"URLBlocklist":["file://*"]}' \
+    | tee /etc/chromium/policies/managed/00_policy.json > /etc/opt/chrome/policies/managed/00_policy.json
+
 RUN mkdir -p /files
 
 COPY --chmod=755 api/entrypoint.sh /app/api/entrypoint.sh
@@ -104,6 +108,7 @@ EXPOSE 3000 9223
 ENV HOST_IP=localhost \
     DBUS_SESSION_BUS_ADDRESS=autolaunch:
 
-ENTRYPOINT ["/app/api/entrypoint.sh"]
+# Tini runs as PID 1 to forward signals and reap zombies (like compose `init: true`)
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/api/entrypoint.sh"]
 
 COPY --from=build /app /app

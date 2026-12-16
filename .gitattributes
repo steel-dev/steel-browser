@@ -1,3 +1,5 @@
 * text=auto
 *.sh text eol=lf
 *.conf text eol=lf
+.husky/* text eol=lf
+ui/src/client/** linguist-generated

@@ -4,6 +4,11 @@ import { HttpsProxyAgent } from "https-proxy-agent";
 import { SocksProxyAgent } from "socks-proxy-agent";
 import { env } from "../env.js";
 
+export interface TimezoneResolution {
+  timezone: string;
+  fellBack: boolean;
+}
+
 export interface TimezoneFetchResult {
   timezone: string | null;
   error?: string;
@@ -20,12 +25,13 @@ export class TimezoneFetcher {
   private logger: FastifyBaseLogger;
   private fetchPromises: Map<string, Promise<TimezoneFetchResult>> = new Map();
   private readonly FETCH_TIMEOUT = 2000;
+  private readonly PROXY_FETCH_TIMEOUT = 5000;
+  private readonly PROXY_ATTEMPTS = 2;
   private readonly services: TimezoneService[];
 
   constructor(logger: FastifyBaseLogger) {
     this.logger = logger;
 
-    // Use timezone service URL from env, default to ipinfo.io
     const serviceUrl = env.TIMEZONE_SERVICE_URL || "https://ipinfo.io/json";
 
     this.services = [
@@ -37,14 +43,17 @@ export class TimezoneFetcher {
     ];
   }
 
-  private startFetch(proxyUrl?: string): Promise<TimezoneFetchResult> {
+  private startFetch(
+    proxyUrl: string | undefined,
+    timeoutMs: number,
+  ): Promise<TimezoneFetchResult> {
     const cacheKey = proxyUrl || "direct";
     const existing = this.fetchPromises.get(cacheKey);
     if (existing) {
       return existing;
     }
 
-    const fetchPromise = this.fetchTimezoneInternal(proxyUrl);
+    const fetchPromise = this.fetchTimezoneInternal(proxyUrl, timeoutMs);
 
     this.fetchPromises.set(cacheKey, fetchPromise);
 
@@ -56,9 +65,17 @@ export class TimezoneFetcher {
   }
 
   public async getTimezone(proxyUrl?: string, fallback?: string): Promise<string> {
+    return (await this.resolveTimezone(proxyUrl, fallback)).timezone;
+  }
+
+  public async resolveTimezone(
+    proxyUrl?: string,
+    fallback?: string,
+    timeoutMs = proxyUrl ? this.PROXY_FETCH_TIMEOUT : this.FETCH_TIMEOUT,
+  ): Promise<TimezoneResolution> {
     const startTime = Date.now();
     try {
-      const result = await this.startFetch(proxyUrl);
+      const result = await this.startFetch(proxyUrl, timeoutMs);
       if (result.timezone) {
         const duration = Date.now() - startTime;
         this.logger.info(
@@ -70,7 +87,7 @@ export class TimezoneFetcher {
           },
           `[TimezoneFetcher] Successfully fetched timezone`,
         );
-        return result.timezone;
+        return { timezone: result.timezone, fellBack: false };
       }
     } catch (error) {
       const duration = Date.now() - startTime;
@@ -85,10 +102,30 @@ export class TimezoneFetcher {
 
     const fallbackTimezone = fallback || Intl.DateTimeFormat().resolvedOptions().timeZone;
     this.logger.info(`[TimezoneFetcher] Using fallback timezone: ${fallbackTimezone}`);
-    return fallbackTimezone;
+    return { timezone: fallbackTimezone, fellBack: true };
   }
 
-  private async fetchTimezoneInternal(proxyUrl?: string): Promise<TimezoneFetchResult> {
+  private async fetchTimezoneInternal(
+    proxyUrl: string | undefined,
+    timeoutMs: number,
+  ): Promise<TimezoneFetchResult> {
+    const deadline = Date.now() + timeoutMs;
+    const attempts = proxyUrl ? this.PROXY_ATTEMPTS : 1;
+    let result: TimezoneFetchResult = { timezone: null };
+    for (let attempt = 1; attempt <= attempts && !result.timezone; attempt++) {
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      const slice =
+        attempt < attempts ? Math.min(left, Math.max(1, Math.floor(timeoutMs / attempts))) : left;
+      result = await this.fetchTimezoneOnce(proxyUrl, slice);
+    }
+    return result;
+  }
+
+  private async fetchTimezoneOnce(
+    proxyUrl: string | undefined,
+    timeoutMs: number,
+  ): Promise<TimezoneFetchResult> {
     const agent = proxyUrl
       ? proxyUrl.startsWith("socks")
         ? new SocksProxyAgent(proxyUrl)
@@ -100,7 +137,8 @@ export class TimezoneFetcher {
         const response = await axios.get(service.url, {
           httpAgent: agent,
           httpsAgent: agent,
-          timeout: this.FETCH_TIMEOUT,
+          timeout: timeoutMs,
+          signal: AbortSignal.timeout(timeoutMs),
         });
 
         const timezone = service.parseTimezone(response.data);

@@ -2,6 +2,7 @@ import fastifyView from "@fastify/view";
 import { FastifyPluginAsync } from "fastify";
 import fp from "fastify-plugin";
 import path, { dirname } from "node:path";
+import { env } from "./env.js";
 import browserInstancePlugin from "./plugins/browser.js";
 import browserSessionPlugin from "./plugins/browser-session.js";
 import browserWebSocket from "./plugins/browser-socket/browser-socket.js";
@@ -15,17 +16,21 @@ import {
   cdpRoutes,
   filesRoutes,
   logsRoutes,
+  recordingRoutes,
   seleniumRoutes,
   sessionsRoutes,
 } from "./routes.js";
 import { fileURLToPath } from "node:url";
 import ejs from "ejs";
 import type { CDPService } from "./services/cdp/cdp.service.js";
+import type { CommandEngine } from "./services/commands/engine.js";
 import type { BrowserLauncherOptions } from "./types/browser.js";
 import { WebSocketHandler } from "./types/websocket.js";
 import { WebSocketRegistryService } from "./services/websocket-registry.service.js";
 import { SessionService } from "./services/session.service.js";
+import { RecordingService } from "./services/recording.service.js";
 import { LogStorage } from "./services/cdp/instrumentation/storage/log-storage.interface.js";
+import type { DuckDBStorageOptions } from "./services/cdp/instrumentation/storage/duckdb-storage.js";
 
 // We need to redeclare any decorators from within the plugin that we want to expose
 declare module "fastify" {
@@ -34,6 +39,8 @@ declare module "fastify" {
     cdpService: CDPService;
     sessionService: SessionService;
     webSocketRegistry: WebSocketRegistryService;
+    commandEngine: CommandEngine | null;
+    recordingService: RecordingService | null;
     registerCDPLaunchHook: (hook: (config: BrowserLauncherOptions) => Promise<void> | void) => void;
     registerCDPShutdownHook: (
       hook: (config: BrowserLauncherOptions | null) => Promise<void> | void,
@@ -48,12 +55,24 @@ export interface SteelBrowserConfig {
     maxSizePerSession?: number;
   };
   customWsHandlers?: WebSocketHandler[];
-  logging?: {
+  logging?: Pick<
+    DuckDBStorageOptions,
+    "memoryLimit" | "maxThreads" | "writeBufferSize" | "writeBufferFlushInterval"
+  > & {
     enableStorage?: boolean;
     storagePath?: string;
     enableConsoleLogging?: boolean;
     enableLogsRoutes?: boolean;
   };
+  recording?: {
+    maxBytes: number;
+  };
+  apiReference?: boolean;
+  /** Proxy URL for the idle browser. */
+  defaultProxyUrl?: string;
+  // How the commands engine ends a live session. Lets a host that embeds steel-browser route
+  // the end through its own shutdown path. Omitted, the session service ends it directly.
+  endSession?: (sessionId: string) => Promise<void>;
 }
 
 const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastify, opts) => {
@@ -68,7 +87,7 @@ const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastif
   await fastify.register(requestLogger);
   await fastify.register(openAPIPlugin);
   await fastify.register(fileStoragePlugin);
-  await fastify.register(browserInstancePlugin);
+  await fastify.register(browserInstancePlugin, { defaultProxyUrl: opts.defaultProxyUrl });
   await fastify.register(seleniumPlugin);
   await fastify.register(browserWebSocket, {
     customHandlers: opts.customWsHandlers,
@@ -77,11 +96,26 @@ const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastif
   await fastify.register(browserSessionPlugin);
 
   // Routes
+  const commands = env.ENABLE_COMMANDS_API
+    ? await import("./modules/commands/commands.routes.js")
+    : null;
+  fastify.decorate(
+    "commandEngine",
+    commands ? commands.createCommandEngine(fastify, { endSession: opts.endSession }) : null,
+  );
+  fastify.decorate(
+    "recordingService",
+    opts.recording ? new RecordingService(opts.recording.maxBytes) : null,
+  );
   await fastify.register(actionsRoutes, { prefix: "/v1" });
   await fastify.register(sessionsRoutes, { prefix: "/v1" });
+  await fastify.register(recordingRoutes, { prefix: "/v1" });
   await fastify.register(cdpRoutes, { prefix: "/v1" });
   await fastify.register(seleniumRoutes);
   await fastify.register(filesRoutes, { prefix: "/v1" });
+  if (commands) {
+    await fastify.register(commands.default, { prefix: "/v1" });
+  }
 
   const enableLogsRoutes = opts.logging?.enableLogsRoutes ?? true;
   if (enableLogsRoutes) {

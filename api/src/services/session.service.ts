@@ -7,10 +7,15 @@ import { v4 as uuidv4 } from "uuid";
 import { env } from "../env.js";
 import { BrowserFingerprintWithHeaders } from "fingerprint-generator";
 import { CredentialsOptions, SessionDetails } from "../modules/sessions/sessions.schema.js";
-import { BrowserLauncherOptions, OptimizeBandwidthOptions } from "../types/index.js";
+import {
+  BrowserLaunchExtra,
+  BrowserLauncherOptions,
+  OptimizeBandwidthOptions,
+} from "../types/index.js";
 import { IProxyServer, ProxyServer } from "../utils/proxy.js";
 import { getBaseUrl, getUrl } from "../utils/url.js";
 import { CDPService } from "./cdp/cdp.service.js";
+import { ShutdownReason } from "./cdp/plugins/core/base-plugin.js";
 import { CookieData } from "./context/types.js";
 import { FileService } from "./file.service.js";
 import { SeleniumService } from "./selenium.service.js";
@@ -45,7 +50,10 @@ const defaultSession = {
   solveCaptcha: false,
 };
 
-export type ProxyFactory = (proxyUrl: string) => Promise<IProxyServer> | IProxyServer;
+export type ProxyFactory = (
+  proxyUrl: string,
+  options?: OptimizeBandwidthOptions,
+) => Promise<IProxyServer> | IProxyServer;
 
 export class SessionService {
   private logger: FastifyBaseLogger;
@@ -99,13 +107,18 @@ export class SessionService {
     optimizeBandwidth?: boolean | OptimizeBandwidthOptions;
     extensions?: string[];
     timezone?: string;
+    timezoneLookupTimeoutMs?: number;
     dimensions?: { width: number; height: number };
-    extra?: Record<string, Record<string, string>>;
+    extra?: BrowserLaunchExtra;
     credentials: CredentialsOptions;
     skipFingerprintInjection?: boolean;
     userPreferences?: Record<string, any>;
     deviceConfig?: { device: "desktop" | "mobile" };
+    fullscreen?: boolean;
     headless?: boolean;
+    dangerouslyLogRequestDetails?: boolean;
+    captureWorkerNetwork?: boolean;
+    caCertificates?: string[];
   }): Promise<SessionDetails> {
     const {
       sessionId,
@@ -124,30 +137,43 @@ export class SessionService {
       skipFingerprintInjection,
       userPreferences,
       deviceConfig,
+      fullscreen,
       headless,
+      dangerouslyLogRequestDetails,
+      captureWorkerNetwork,
+      caCertificates,
     } = options;
 
     // start fetching timezone as early as possible
-    let timezonePromise: Promise<string>;
-    if (options.timezone) {
-      timezonePromise = Promise.resolve(options.timezone);
-    } else {
-      timezonePromise = this.timezoneFetcher.getTimezone(
-        proxyUrl,
-        env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone,
-      );
-    }
+    const timezoneLookup = options.timezone
+      ? Promise.resolve({ timezone: options.timezone, fellBack: false })
+      : this.timezoneFetcher.resolveTimezone(
+          proxyUrl,
+          env.DEFAULT_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone,
+          options.timezoneLookupTimeoutMs,
+        );
 
     // If dimensions not provided, get from CDP service
-    const finalDimensions = dimensions || this.cdpService.getDimensions();
+    const MIN_MOBILE_WIDTH = 508;
+    const MIN_MOBILE_HEIGHT = 1074;
+    const isMobileDevice = deviceConfig?.device === "mobile";
+    const resolvedDimensions = dimensions || this.cdpService.getDimensions();
+    const finalDimensions =
+      isMobileDevice && resolvedDimensions
+        ? {
+            width: Math.max(resolvedDimensions.width, MIN_MOBILE_WIDTH),
+            height: Math.max(resolvedDimensions.height, MIN_MOBILE_HEIGHT),
+          }
+        : resolvedDimensions;
 
-    await this.resetSessionInfo({
+    const session = await this.resetSessionInfo({
       id: sessionId || uuidv4(),
-      status: "live",
+      status: "idle",
       proxy: proxyUrl,
       solveCaptcha: false,
       dimensions: finalDimensions,
       isSelenium,
+      deviceConfig,
     });
 
     const userDataDir =
@@ -155,11 +181,6 @@ export class SessionService {
         ? path.join(dirname(fileURLToPath(import.meta.url)), "..", "..", "user-data-dir")
         : env.CHROME_USER_DATA_DIR || path.join(os.tmpdir(), "steel-chrome");
     await mkdir(userDataDir, { recursive: true });
-
-    if (proxyUrl) {
-      this.activeSession.proxyServer = await this.proxyFactory(proxyUrl);
-      await this.activeSession.proxyServer.listen();
-    }
 
     const defaultUserPreferences = {
       plugins: {
@@ -187,10 +208,15 @@ export class SessionService {
 
     const normalizedOptimize = normalizeOptimizeBandwidth(optimizeBandwidth);
 
+    if (proxyUrl) {
+      session.proxyServer = await this.proxyFactory(proxyUrl, normalizedOptimize);
+      await session.proxyServer.listen();
+    }
+
     const browserLauncherOptions: BrowserLauncherOptions = {
       options: {
         headless: headless ?? env.CHROME_HEADLESS,
-        proxyUrl: this.activeSession.proxyServer?.url,
+        proxyUrl: session.proxyServer?.url,
       },
       sessionContext,
       userAgent,
@@ -199,21 +225,27 @@ export class SessionService {
       optimizeBandwidth: normalizedOptimize,
       extensions: extensions || [],
       logSinkUrl,
-      timezone: timezonePromise,
-      dimensions,
+      timezone: timezoneLookup.then(({ timezone }) => timezone),
+      timezoneFellBack: timezoneLookup.then(({ fellBack }) => fellBack),
+      dimensions: finalDimensions,
       userDataDir,
       userPreferences: mergedUserPreferences,
       extra,
       credentials,
       skipFingerprintInjection,
       deviceConfig,
+      fullscreen,
+      dangerouslyLogRequestDetails,
+      captureWorkerNetwork,
+      caCertificates,
     };
 
     if (isSelenium) {
-      await this.cdpService.shutdown();
+      await this.cdpService.shutdown(ShutdownReason.MODE_SWITCH);
+      await this.fileService.cleanupFiles();
       await this.seleniumService.launch(browserLauncherOptions);
 
-      Object.assign(this.activeSession, {
+      Object.assign(session, {
         websocketUrl: "",
         debugUrl: "",
         sessionViewerUrl: "",
@@ -221,13 +253,12 @@ export class SessionService {
           userAgent ||
           "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         dimensions: this.cdpService.getDimensions(),
+        deviceConfig,
       });
-
-      return this.activeSession;
     } else {
       await this.cdpService.startNewSession(browserLauncherOptions);
 
-      Object.assign(this.activeSession, {
+      Object.assign(session, {
         websocketUrl: getBaseUrl("ws"),
         debugUrl: getUrl("v1/sessions/debug"),
         debuggerUrl: getUrl("v1/devtools/inspector.html"),
@@ -236,10 +267,15 @@ export class SessionService {
           this.cdpService.getUserAgent() ||
           "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         dimensions: this.cdpService.getDimensions(),
+        deviceConfig,
       });
     }
 
-    return this.activeSession;
+    if (this.activeSession !== session || session.status !== "idle") {
+      throw new Error("Session changed during launch");
+    }
+    session.status = "live";
+    return session;
   }
 
   public async endSession(): Promise<SessionDetails> {
@@ -247,11 +283,6 @@ export class SessionService {
     this.activeSession.status = "released";
     this.activeSession.duration =
       new Date().getTime() - new Date(this.activeSession.createdAt).getTime();
-
-    if (this.activeSession.proxyServer) {
-      this.activeSession.proxyTxBytes = this.activeSession.proxyServer.txBytes;
-      this.activeSession.proxyRxBytes = this.activeSession.proxyServer.rxBytes;
-    }
 
     if (this.activeSession.isSelenium) {
       this.seleniumService.close();
@@ -261,18 +292,29 @@ export class SessionService {
     }
 
     const releasedSession = this.activeSession;
+    // resetSessionInfo closes the proxy and clears the field, so hold the
+    // reference to read from afterwards.
+    const proxyServer = releasedSession.proxyServer;
 
     await this.resetSessionInfo({
       id: uuidv4(),
       status: "idle",
     });
 
+    // A connection is credited on `connectionClosed`, and long-lived tunnels stay
+    // open until the browser goes away, so take the counters once the proxy has
+    // closed to get the settled totals.
+    if (proxyServer) {
+      releasedSession.proxyTxBytes = proxyServer.txBytes;
+      releasedSession.proxyRxBytes = proxyServer.rxBytes;
+    }
+
     this.pastSessions.push(releasedSession);
 
     return releasedSession;
   }
 
-  private async resetSessionInfo(overrides?: Partial<SessionDetails>): Promise<SessionDetails> {
+  private async resetSessionInfo(overrides?: Partial<SessionDetails>): Promise<Session> {
     this.activeSession.complete();
 
     await this.activeSession.proxyServer?.close(true);
@@ -292,6 +334,10 @@ export class SessionService {
     };
 
     return this.activeSession;
+  }
+
+  public browserEmulatesDevice(): boolean {
+    return this.cdpService.browserEmulatesDevice();
   }
 
   public setProxyFactory(factory: ProxyFactory) {

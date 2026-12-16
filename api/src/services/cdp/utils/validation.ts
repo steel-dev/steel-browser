@@ -138,6 +138,9 @@ export async function isSimilarConfig(
   const currentArgs = normalizeArgs(current.options?.args);
   const nextArgs = normalizeArgs(next.options?.args);
 
+  const currentDisabledFeatures = [...new Set(current.options?.disableFeatures)].sort();
+  const nextDisabledFeatures = [...new Set(next.options?.disableFeatures)].sort();
+
   const currentExt = normalizeExt(current.extensions);
   const nextExt = normalizeExt(next.extensions);
 
@@ -152,6 +155,9 @@ export async function isSimilarConfig(
 
   const currentSkipFingerprint = current.skipFingerprintInjection ?? false;
   const nextSkipFingerprint = next.skipFingerprintInjection ?? false;
+
+  const currentBrowserEmulatesDevice = current.browserEmulatesDevice ?? false;
+  const nextBrowserEmulatesDevice = next.browserEmulatesDevice ?? false;
 
   const currentWidth = current.dimensions?.width ?? 1920;
   const nextWidth = next.dimensions?.width ?? 1920;
@@ -172,18 +178,23 @@ export async function isSimilarConfig(
 
   return (
     currentHeadless === nextHeadless &&
+    Boolean(current.options?.runtimeExtensions) === Boolean(next.options?.runtimeExtensions) &&
     currentProxy === nextProxy &&
     currentUserAgent === nextUserAgent &&
     currentUserDataDir === nextUserDataDir &&
     currentSkipFingerprint === nextSkipFingerprint &&
+    currentBrowserEmulatesDevice === nextBrowserEmulatesDevice &&
     currentWidth === nextWidth &&
     currentHeight === nextHeight &&
     currentBlockAds === nextBlockAds &&
     JSON.stringify(currentArgs) === JSON.stringify(nextArgs) &&
+    JSON.stringify(currentDisabledFeatures) === JSON.stringify(nextDisabledFeatures) &&
     JSON.stringify(currentExt) === JSON.stringify(nextExt) &&
     JSON.stringify(currentExtra) === JSON.stringify(nextExtra) &&
     JSON.stringify(current.userPreferences) === JSON.stringify(next.userPreferences) &&
     JSON.stringify(current.deviceConfig) === JSON.stringify(next.deviceConfig) &&
+    JSON.stringify((current.caCertificates ?? []).slice().sort()) ===
+      JSON.stringify((next.caCertificates ?? []).slice().sort()) &&
     (await timezoneComparisonPromise)
   );
 }

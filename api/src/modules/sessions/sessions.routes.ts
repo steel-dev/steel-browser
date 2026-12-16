@@ -19,6 +19,7 @@ import {
   SessionsPDFRequest,
 } from "./sessions.schema.js";
 import { BrowserEventType, EmitEvent } from "../../types/enums.js";
+import { quickAction } from "../commands/commands.guard.js";
 
 async function routes(server: FastifyInstance) {
   server.get(
@@ -177,6 +178,13 @@ async function routes(server: FastifyInstance) {
         timestamp: new Date().toISOString(),
         data: request.body,
       });
+      server.cdpService.emit(EmitEvent.Recording, request.body);
+      server.recordingService?.append(
+        server.sessionService.activeSession.id,
+        request.body.events,
+        request.body.tabId,
+        Number(request.headers["content-length"]) || JSON.stringify(request.body.events).length,
+      );
       return reply.send({ status: "ok" });
     },
   );
@@ -215,7 +223,9 @@ async function routes(server: FastifyInstance) {
       },
     },
     async (request: SessionsScrapeRequest, reply: FastifyReply) =>
-      handleScrape(server.sessionService, server.cdpService, request, reply),
+      quickAction(server, request, reply, () =>
+        handleScrape(server.sessionService, server.cdpService, request, reply),
+      ),
   );
 
   server.post(
@@ -233,7 +243,9 @@ async function routes(server: FastifyInstance) {
       },
     },
     async (request: SessionsScreenshotRequest, reply: FastifyReply) =>
-      handleScreenshot(server.sessionService, server.cdpService, request, reply),
+      quickAction(server, request, reply, () =>
+        handleScreenshot(server.sessionService, server.cdpService, request, reply),
+      ),
   );
 
   server.post(
@@ -251,7 +263,9 @@ async function routes(server: FastifyInstance) {
       },
     },
     async (request: SessionsPDFRequest, reply: FastifyReply) =>
-      handlePDF(server.sessionService, server.cdpService, request, reply),
+      quickAction(server, request, reply, () =>
+        handlePDF(server.sessionService, server.cdpService, request, reply),
+      ),
   );
 }
 

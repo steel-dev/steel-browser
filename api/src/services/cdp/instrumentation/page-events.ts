@@ -1,46 +1,25 @@
-import type { Page, TargetType, Protocol } from "puppeteer-core";
+import type { Page, CDPSession, TargetType, Protocol } from "puppeteer-core";
 import { BrowserEventType } from "../../../types/index.js";
 import { BrowserLogger } from "./browser-logger.js";
+import { attachNetworkEvents } from "./network-events.js";
+import type { AttachNetworkEventsOptions } from "./network-events.js";
 import { formatLocation, serializeRemoteObject } from "./utils.js";
 
+export interface AttachPageEventsOptions extends AttachNetworkEventsOptions {}
+
+/**
+ * Attach page-level event listeners. The caller must pass an already-enabled
+ * CDP session (with Network, Runtime, Log domains enabled) so that all
+ * listeners share a single session per target.
+ */
 export async function attachPageEvents(
   page: Page,
+  session: CDPSession,
   logger: BrowserLogger,
   targetType: TargetType,
+  options?: AttachPageEventsOptions,
 ): Promise<void> {
   const pageId = (page.target() as any)._targetId as string;
-
-  // network requests
-  page.on("request", (req) => {
-    logger.record({
-      type: BrowserEventType.Request,
-      timestamp: new Date().toISOString(),
-      pageId,
-      targetType,
-      request: { method: req.method(), url: req.url() },
-    });
-  });
-
-  page.on("response", (res) => {
-    logger.record({
-      type: BrowserEventType.Response,
-      timestamp: new Date().toISOString(),
-      pageId,
-      targetType,
-      response: { status: res.status(), url: res.url() },
-    });
-  });
-
-  page.on("requestfailed", (req) => {
-    const failure = req.failure();
-    logger.record({
-      type: BrowserEventType.RequestFailed,
-      timestamp: new Date().toISOString(),
-      pageId,
-      targetType,
-      error: { message: failure?.errorText ?? "unknown", url: req.url() },
-    });
-  });
 
   // navigation
   page.on("framenavigated", (frame) => {
@@ -63,7 +42,9 @@ export async function attachPageEvents(
     navigation: { url: page.url() },
   });
 
-  const session = await page.createCDPSession();
+  // This fires for ALL page-target requests including form POST navigations,
+  // unlike Puppeteer's page.on("request") which depends on Fetch interception.
+  attachNetworkEvents(session, logger, pageId, targetType, options);
 
   session.on("Runtime.consoleAPICalled", (event: Protocol.Runtime.ConsoleAPICalledEvent) => {
     const text = event.args.map(serializeRemoteObject).join(" ");

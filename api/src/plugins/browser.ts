@@ -21,7 +21,10 @@ declare module "fastify" {
   }
 }
 
-const browserInstancePlugin: FastifyPluginAsync = async (fastify, _options) => {
+const browserInstancePlugin: FastifyPluginAsync<{ defaultProxyUrl?: string }> = async (
+  fastify,
+  options,
+) => {
   const loggingConfig = fastify.steelBrowserConfig?.logging || {};
   const enableStorage = loggingConfig.enableStorage ?? env.LOG_STORAGE_ENABLED ?? false;
   const enableConsoleLogging = loggingConfig.enableConsoleLogging ?? true;
@@ -35,12 +38,12 @@ const browserInstancePlugin: FastifyPluginAsync = async (fastify, _options) => {
 
     storage = new DuckDBStorage({
       dbPath: storagePath,
-      maxThreads: 1,
-      memoryLimit: "128MB",
+      maxThreads: loggingConfig.maxThreads ?? 1,
+      memoryLimit: loggingConfig.memoryLimit ?? "128MB",
       parquetCompression: "none",
       enableWriteBuffer: true,
-      writeBufferSize: 200,
-      writeBufferFlushInterval: 2000,
+      writeBufferSize: loggingConfig.writeBufferSize ?? 200,
+      writeBufferFlushInterval: loggingConfig.writeBufferFlushInterval ?? 2000,
     });
 
     await storage.initialize();
@@ -53,6 +56,10 @@ const browserInstancePlugin: FastifyPluginAsync = async (fastify, _options) => {
   }
 
   const cdpService = new CDPService({}, fastify.log, storage, enableConsoleLogging);
+  // Applied before the eager launch below so the first browser starts with it.
+  if (options?.defaultProxyUrl) {
+    cdpService.setDefaultProxyUrl(options.defaultProxyUrl);
+  }
 
   fastify.decorate("cdpService", cdpService);
   fastify.decorate(

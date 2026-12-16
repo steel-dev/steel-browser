@@ -1,9 +1,10 @@
-import { Database } from "duckdb-async";
+import { DuckDBConnection, DuckDBInstance, type DuckDBValue } from "@duckdb/node-api";
 import path from "path";
 import fs from "fs/promises";
 import { LogStorage, LogQuery, LogQueryResult } from "./log-storage.interface.js";
 import { BrowserEventUnion } from "../types.js";
 import { randomUUID } from "crypto";
+import { safeStringify } from "./safe-json.js";
 
 export type ParquetCompression = "zstd" | "snappy" | "gzip" | "none";
 
@@ -44,21 +45,81 @@ export interface DuckDBStorageOptions {
   writeBufferFlushInterval?: number;
 }
 
+// Bound both native bind arguments and serialized payload per INSERT. Allow a
+// single large event through intact, since truncation would change log content.
+const MAX_WRITE_ROWS = 1000;
+const INSERT_ROWS_SQL = `
+  INSERT INTO browser_events (id, timestamp, event_type, target_type, page_id, data, context, indexed_at)
+  SELECT r.id, r.timestamp::TIMESTAMP, r.event_type, r.target_type, r.page_id, r.data, r.context, CURRENT_TIMESTAMP
+  FROM (
+    SELECT unnest(from_json(?::JSON, '[{"id":"VARCHAR","timestamp":"VARCHAR","event_type":"VARCHAR","target_type":"VARCHAR","page_id":"VARCHAR","data":"VARCHAR","context":"VARCHAR"}]')) AS r
+  )
+`;
+
+interface InsertRow {
+  id: string;
+  timestamp: string;
+  event_type: string;
+  target_type: string | null;
+  page_id: string | null;
+  data: string;
+  context: string;
+}
+const MAX_WRITE_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_RETRY_DELAY_MS = 30_000;
+
+type PendingWrite = { event: BrowserEventUnion; context: Record<string, any> };
+
+// A DuckDB connection runs one statement at a time and fails overlapping calls, so queue them.
+function serialConnection(conn: DuckDBConnection) {
+  let tail: Promise<unknown> = Promise.resolve();
+  const enqueue = <T>(task: () => Promise<T>) => {
+    const next = tail.then(task, task);
+    tail = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  };
+  return {
+    run: (sql: string, params?: DuckDBValue[]) => enqueue(() => conn.run(sql, params)),
+    all: <T>(sql: string, params?: DuckDBValue[]) =>
+      enqueue(async () => (await conn.runAndReadAll(sql, params)).getRowObjectsJS() as T[]),
+    closeSync: () => conn.closeSync(),
+  };
+}
+
+type SerialConnection = ReturnType<typeof serialConnection>;
+
+function closeDuckDB(db: SerialConnection | undefined, instance: DuckDBInstance) {
+  db?.closeSync();
+  instance.closeSync();
+}
+
+const STATS_SQL = `
+  SELECT COUNT(*) as total, MIN(timestamp) as oldest, MAX(timestamp) as newest
+  FROM browser_events
+`;
+
 export class DuckDBStorage implements LogStorage {
-  private db: Database | null = null;
+  private instance: DuckDBInstance | null = null;
+  private db: SerialConnection | null = null;
   private dbPath: string;
   private maxThreads: number;
   private memoryLimit: string;
   private parquetCompression: ParquetCompression;
-  private isInitialized = false;
 
-  // Write buffer for batching
-  private writeBuffer: Array<{ event: BrowserEventUnion; context: Record<string, any> }> = [];
+  // Keep each entry until its INSERT commits. An ordered set lets us release
+  // committed entries without shifting or copying the remaining backlog.
+  private writeBuffer = new Set<PendingWrite>();
+  private committedWrites = 0;
   private writeBufferEnabled: boolean;
   private writeBufferSize: number;
   private writeBufferFlushInterval: number;
   private flushTimer: NodeJS.Timeout | null = null;
-  private isFlushing = false;
+  private writeOperation: Promise<void> | null = null;
+  private retryDelay = 0;
+  private retryAt = 0;
 
   constructor(options: DuckDBStorageOptions = {}) {
     this.dbPath = options.dbPath || ":memory:";
@@ -68,184 +129,175 @@ export class DuckDBStorage implements LogStorage {
     this.writeBufferEnabled = options.enableWriteBuffer ?? true;
     this.writeBufferSize = options.writeBufferSize ?? 100;
     this.writeBufferFlushInterval = options.writeBufferFlushInterval ?? 1000;
-  }
 
-  async initialize(): Promise<void> {
-    if (this.isInitialized) return;
-
-    this.db = await Database.create(this.dbPath, {});
-
-    // Throttle CPU usage: limit threads and memory
-    await this.db.run(`SET threads = ${this.maxThreads}`);
-    await this.db.run(`SET memory_limit = '${this.memoryLimit}'`);
-
-    console.log(`DuckDB initialized: threads=${this.maxThreads}, memory=${this.memoryLimit}`);
-
-    await this.db.run(`
-      CREATE TABLE IF NOT EXISTS browser_events (
-        id VARCHAR PRIMARY KEY,
-        timestamp TIMESTAMP NOT NULL,
-        event_type VARCHAR NOT NULL,
-        target_type VARCHAR,
-        page_id VARCHAR,
-        data JSON NOT NULL,
-        context JSON NOT NULL,
-        indexed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
-
-    console.log("Created browser_events table");
-
-    await this.db.run(`
-      CREATE INDEX IF NOT EXISTS idx_timestamp ON browser_events(timestamp);
-    `);
-    await this.db.run(`
-      CREATE INDEX IF NOT EXISTS idx_event_type ON browser_events(event_type);
-    `);
-    await this.db.run(`
-      CREATE INDEX IF NOT EXISTS idx_page_id ON browser_events(page_id);
-    `);
-
-    // Start periodic flush timer if write buffering is enabled
-    if (this.writeBufferEnabled) {
-      this.startFlushTimer();
+    if (!Number.isSafeInteger(this.writeBufferSize) || this.writeBufferSize < 1) {
+      throw new RangeError("writeBufferSize must be a positive integer");
     }
-
-    this.isInitialized = true;
+    if (
+      !Number.isInteger(this.writeBufferFlushInterval) ||
+      this.writeBufferFlushInterval < 1 ||
+      this.writeBufferFlushInterval > 2_147_483_647
+    ) {
+      throw new RangeError("writeBufferFlushInterval must be between 1 and 2147483647 ms");
+    }
   }
 
-  private startFlushTimer(): void {
-    if (this.flushTimer) return;
-    this.flushTimer = setInterval(() => {
-      this.flushWriteBuffer().catch((err) => {
-        console.error("DuckDB flush error:", err);
+  initialize(): Promise<void> {
+    return this.runWriteOperation(async () => {
+      if (this.db) return;
+
+      const instance = await DuckDBInstance.create(this.dbPath, {
+        threads: String(this.maxThreads),
+        memory_limit: this.memoryLimit,
       });
-    }, this.writeBufferFlushInterval);
-    // Don't block process exit
-    this.flushTimer.unref();
+      let db: SerialConnection | undefined;
+      try {
+        db = serialConnection(await instance.connect());
+        await db.run(`
+          CREATE TABLE IF NOT EXISTS browser_events (
+            id VARCHAR PRIMARY KEY,
+            timestamp TIMESTAMP NOT NULL,
+            event_type VARCHAR NOT NULL,
+            target_type VARCHAR,
+            page_id VARCHAR,
+            data JSON NOT NULL,
+            context JSON NOT NULL,
+            indexed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          )
+        `);
+        await db.run("CREATE INDEX IF NOT EXISTS idx_timestamp ON browser_events(timestamp)");
+        await db.run("CREATE INDEX IF NOT EXISTS idx_event_type ON browser_events(event_type)");
+        await db.run("CREATE INDEX IF NOT EXISTS idx_page_id ON browser_events(page_id)");
+      } catch (err) {
+        try {
+          closeDuckDB(db, instance);
+        } catch (closeError) {
+          console.error("Error closing DuckDB after initialization failure:", closeError);
+        }
+        throw err;
+      }
+
+      this.instance = instance;
+      this.db = db;
+      console.log(`DuckDB initialized: threads=${this.maxThreads}, memory=${this.memoryLimit}`);
+      if (this.writeBufferEnabled) {
+        this.flushTimer = setInterval(() => {
+          this.autoFlush().catch((err) => {
+            console.error("DuckDB flush error:", err);
+          });
+        }, this.writeBufferFlushInterval);
+        this.flushTimer.unref();
+      }
+    });
   }
 
-  private stopFlushTimer(): void {
-    if (this.flushTimer) {
-      clearInterval(this.flushTimer);
-      this.flushTimer = null;
-    }
+  private async autoFlush(): Promise<void> {
+    if (this.writeOperation || !this.writeBuffer.size || performance.now() < this.retryAt) return;
+    await this.flush();
   }
 
-  private async flushWriteBuffer(): Promise<void> {
-    if (this.isFlushing || this.writeBuffer.length === 0 || !this.db) return;
+  private runWriteOperation(run: () => Promise<void>): Promise<void> {
+    // A previous caller receives its own error. Allow later explicit operations
+    // to retry, while automatic flushes respect the cooldown.
+    const previous = this.writeOperation?.catch(() => {}) ?? Promise.resolve();
+    const operation = previous.then(run).finally(() => {
+      if (this.writeOperation === operation) this.writeOperation = null;
+    });
+    this.writeOperation = operation;
+    return operation;
+  }
 
-    this.isFlushing = true;
-    const toFlush = this.writeBuffer.splice(0, this.writeBuffer.length);
+  private async drainWrites(db: SerialConnection, through: number): Promise<void> {
+    if (this.committedWrites >= through) return;
 
     try {
-      await this.writeBatchInternal(toFlush);
+      while (this.committedWrites < through) {
+        const count = Math.min(
+          through - this.committedWrites,
+          this.writeBufferSize,
+          MAX_WRITE_ROWS,
+        );
+        const batch = Array.from(this.writeBuffer.values().take(count));
+        const inserted = await this.writeChunk(db, batch);
+        for (let i = 0; i < inserted; i++) this.writeBuffer.delete(batch[i]);
+        this.committedWrites += inserted;
+      }
+      this.retryDelay = 0;
+      this.retryAt = 0;
     } catch (err) {
-      // Put events back on failure (at the front)
-      this.writeBuffer.unshift(...toFlush);
+      const interval = this.writeBufferFlushInterval;
+      this.retryDelay = Math.min(
+        Math.max(MAX_RETRY_DELAY_MS, interval),
+        (this.retryDelay || interval) * 2,
+      );
+      this.retryAt = performance.now() + this.retryDelay;
       throw err;
-    } finally {
-      this.isFlushing = false;
     }
   }
 
   async write(event: BrowserEventUnion, context: Record<string, any>): Promise<void> {
-    if (!this.db) {
-      throw new Error("Database not initialized");
-    }
+    await this.writeBatch([{ event, context }]);
+  }
+
+  async writeBatch(events: PendingWrite[]): Promise<void> {
+    if (!this.db) throw new Error("Database not initialized");
+    if (!events.length) return;
 
     if (this.writeBufferEnabled) {
-      // Add to buffer
-      this.writeBuffer.push({ event, context });
-
-      // Flush if buffer is full
-      if (this.writeBuffer.length >= this.writeBufferSize) {
-        await this.flushWriteBuffer();
-      }
+      for (const { event, context } of events) this.writeBuffer.add({ event, context });
+      if (this.writeBuffer.size >= this.writeBufferSize) await this.autoFlush();
       return;
     }
 
-    // Direct write (no buffering)
-    await this.writeSingle(event, context);
-  }
-
-  private async writeSingle(event: BrowserEventUnion, context: Record<string, any>): Promise<void> {
-    if (!this.db) return;
-
-    const stmt = await this.db.prepare(`
-        INSERT INTO browser_events (id, timestamp, event_type, target_type, page_id, data, context, indexed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      `);
-
-    const id = randomUUID();
-    const timestamp = event.timestamp;
-    const eventType = event.type;
-    const targetType = event.targetType || null;
-    const pageId = event.pageId || null;
-    const data = JSON.stringify(event);
-    const contextJson = JSON.stringify(context);
-
-    await stmt.run(id, timestamp, eventType, targetType, pageId, data, contextJson);
-    await stmt.finalize();
-  }
-
-  async writeBatch(
-    events: Array<{ event: BrowserEventUnion; context: Record<string, any> }>,
-  ): Promise<void> {
-    if (!this.db) {
-      throw new Error("Database not initialized");
-    }
-
-    if (events.length === 0) return;
-
-    if (this.writeBufferEnabled) {
-      // Add all to buffer
-      this.writeBuffer.push(...events);
-
-      // Flush if buffer exceeds threshold
-      if (this.writeBuffer.length >= this.writeBufferSize) {
-        await this.flushWriteBuffer();
+    await this.runWriteOperation(async () => {
+      const db = this.requireDatabase();
+      for (let offset = 0; offset < events.length;) {
+        offset += await this.writeChunk(db, events, offset);
       }
-      return;
-    }
-
-    // Direct batch write (no buffering)
-    await this.writeBatchInternal(events);
+    });
   }
 
-  private async writeBatchInternal(
-    events: Array<{ event: BrowserEventUnion; context: Record<string, any> }>,
-  ): Promise<void> {
-    if (!this.db || events.length === 0) return;
+  private requireDatabase(): SerialConnection {
+    if (!this.db) throw new Error("Database not initialized");
+    return this.db;
+  }
 
-    const values: string[] = [];
-    const params: any[] = [];
+  private async writeChunk(
+    db: SerialConnection,
+    events: PendingWrite[],
+    offset = 0,
+  ): Promise<number> {
+    const rows: InsertRow[] = [];
+    let payloadBytes = 0;
 
-    for (const { event, context } of events) {
-      values.push("(?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)");
+    for (let i = offset; i < Math.min(offset + MAX_WRITE_ROWS, events.length); i++) {
+      const { event, context } = events[i];
+      const data = safeStringify(event);
+      const contextJson = safeStringify(context);
+      const bytes = Buffer.byteLength(data) + Buffer.byteLength(contextJson);
+      if (rows.length && payloadBytes + bytes > MAX_WRITE_PAYLOAD_BYTES) break;
 
-      const id = randomUUID();
-      const timestamp = event.timestamp;
-      const eventType = event.type;
-      const targetType = event.targetType || null;
-      const pageId = event.pageId || null;
-      const data = JSON.stringify(event);
-      const contextJson = JSON.stringify(context);
-
-      params.push(id, timestamp, eventType, targetType, pageId, data, contextJson);
+      payloadBytes += bytes;
+      rows.push({
+        id: randomUUID(),
+        timestamp: event.timestamp,
+        event_type: event.type,
+        target_type: event.targetType || null,
+        page_id: event.pageId || null,
+        data,
+        context: contextJson,
+      });
     }
 
-    const sql = `
-      INSERT INTO browser_events (id, timestamp, event_type, target_type, page_id, data, context, indexed_at)
-      VALUES ${values.join(", ")}
-    `;
-
-    await this.db.run(sql, ...params);
+    await db.run(INSERT_ROWS_SQL, [JSON.stringify(rows)]);
+    return rows.length;
   }
 
   async flush(): Promise<void> {
-    // Flush any buffered writes
-    await this.flushWriteBuffer();
+    const through = this.committedWrites + this.writeBuffer.size;
+    await this.runWriteOperation(async () => {
+      if (this.db) await this.drainWrites(this.db, through);
+    });
   }
 
   async query(query: LogQuery): Promise<LogQueryResult> {
@@ -254,7 +306,7 @@ export class DuckDBStorage implements LogStorage {
     }
 
     const conditions: string[] = [];
-    const params: any[] = [];
+    const params: DuckDBValue[] = [];
 
     if (query.startTime) {
       conditions.push("timestamp >= ?");
@@ -286,7 +338,7 @@ export class DuckDBStorage implements LogStorage {
     const offset = query.offset || 0;
 
     const countQuery = `SELECT COUNT(*) as total FROM browser_events ${whereClause}`;
-    const countResult = await this.db.all(countQuery, ...params);
+    const countResult = await this.db.all<{ total: bigint }>(countQuery, params);
     // COUNT(*) may come back as a BigInt from DuckDB bindings – coerce safely for JSON
     const total = Number(countResult[0]?.total ?? 0);
 
@@ -297,9 +349,13 @@ export class DuckDBStorage implements LogStorage {
       ORDER BY timestamp DESC
       LIMIT ? OFFSET ?
     `;
-    const rows = await this.db.all(eventsQuery, ...params, limit, offset);
+    const rows = await this.db.all<{ data: string; context: string }>(eventsQuery, [
+      ...params,
+      limit,
+      offset,
+    ]);
 
-    const events: BrowserEventUnion[] = rows.map((row: any) => {
+    const events: BrowserEventUnion[] = rows.map((row) => {
       const data = JSON.parse(row.data);
       const context = JSON.parse(row.context);
       return { ...data, ...context };
@@ -387,15 +443,10 @@ export class DuckDBStorage implements LogStorage {
       throw new Error("Database not initialized");
     }
 
-    const result = await this.db.all(`
-      SELECT
-        COUNT(*) as total,
-        MIN(timestamp) as oldest,
-        MAX(timestamp) as newest
-      FROM browser_events
-    `);
+    const [row] = await this.db.all<{ total: bigint; oldest: Date | null; newest: Date | null }>(
+      STATS_SQL,
+    );
 
-    const row = result[0];
     let sizeBytes = 0;
 
     // Get file size if using file-based storage
@@ -406,31 +457,28 @@ export class DuckDBStorage implements LogStorage {
 
     return {
       totalEvents: Number(row?.total ?? 0),
-      oldestEvent: row?.oldest ? new Date(row.oldest) : null,
-      newestEvent: row?.newest ? new Date(row.newest) : null,
+      oldestEvent: row?.oldest ?? null,
+      newestEvent: row?.newest ?? null,
       sizeBytes,
     };
   }
 
   async clear(options: { vacuum?: boolean } = {}): Promise<void> {
-    if (!this.db) {
-      throw new Error("Database not initialized");
-    }
+    const through = this.committedWrites + this.writeBuffer.size;
+    await this.runWriteOperation(async () => {
+      const db = this.requireDatabase();
+      await this.drainWrites(db, through);
+      await db.run("DELETE FROM browser_events");
 
-    // Flush any pending writes first
-    await this.flushWriteBuffer();
-
-    await this.db.run("DELETE FROM browser_events");
-
-    // VACUUM is CPU-intensive; run in background by default
-    if (options.vacuum) {
-      await this.db.run("VACUUM");
-    } else {
-      // Fire-and-forget vacuum (don't block)
-      this.db.run("VACUUM").catch((err) => {
-        console.error("Background VACUUM error:", err);
-      });
-    }
+      const vacuum = db.run("VACUUM");
+      if (options.vacuum) {
+        await vacuum;
+      } else {
+        vacuum.catch((err) => {
+          console.error("Background VACUUM error:", err);
+        });
+      }
+    });
   }
 
   /**
@@ -445,24 +493,29 @@ export class DuckDBStorage implements LogStorage {
   }
 
   async close(): Promise<void> {
-    // Stop the flush timer
-    this.stopFlushTimer();
+    await this.runWriteOperation(async () => {
+      const db = this.db;
+      if (!db) return;
 
-    // Flush any remaining buffered writes
-    if (this.writeBuffer.length > 0 && this.db) {
-      try {
-        await this.flushWriteBuffer();
-      } catch (err) {
-        console.error("Error flushing buffer on close:", err);
+      // A failed drain leaves the database and timer available for recovery.
+      while (this.writeBuffer.size) {
+        await this.drainWrites(db, this.committedWrites + this.writeBuffer.size);
       }
-    }
-
-    if (this.db) {
-      await this.db.close();
+      // closeSync checkpoints on the event loop; flush the WAL asynchronously first.
+      await db.run("CHECKPOINT");
       this.db = null;
-    }
-
-    this.isInitialized = false;
+      try {
+        closeDuckDB(db, this.instance!);
+        this.instance = null;
+      } catch (err) {
+        this.db = db;
+        throw err;
+      }
+      if (this.flushTimer) {
+        clearInterval(this.flushTimer);
+        this.flushTimer = null;
+      }
+    });
   }
 
   /**
@@ -470,7 +523,7 @@ export class DuckDBStorage implements LogStorage {
    */
   getBufferStats(): { bufferedEvents: number; isBufferingEnabled: boolean } {
     return {
-      bufferedEvents: this.writeBuffer.length,
+      bufferedEvents: this.writeBuffer.size,
       isBufferingEnabled: this.writeBufferEnabled,
     };
   }

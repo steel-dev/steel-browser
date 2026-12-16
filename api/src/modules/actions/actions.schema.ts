@@ -7,6 +7,7 @@ const ScrapeRequest = z.object({
   format: z.array(z.nativeEnum(ScrapeFormat)).optional(),
   screenshot: z.boolean().optional(),
   pdf: z.boolean().optional(),
+  removeBase64Images: z.boolean().optional(),
   proxyUrl: z
     .string()
     .nullable()
@@ -19,7 +20,7 @@ const ScrapeRequest = z.object({
 });
 
 const ScrapeResponse = z.object({
-  content: z.record(z.nativeEnum(ScrapeFormat), z.any()),
+  content: z.partialRecord(z.nativeEnum(ScrapeFormat), z.any()),
   metadata: z.object({
     title: z.string().optional(),
     language: z.string().optional(),
@@ -44,6 +45,7 @@ const ScrapeResponse = z.object({
     favicon: z.string().optional(),
 
     jsonLd: z.any().optional(),
+    wordCount: z.number().optional(),
     statusCode: z.number().int(),
   }),
   links: z.array(

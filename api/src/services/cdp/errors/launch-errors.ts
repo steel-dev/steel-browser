@@ -53,6 +53,7 @@ export enum FingerprintStage {
 export enum ResourceType {
   EXTENSIONS = "extensions",
   FILE = "file",
+  PROFILE = "profile",
 }
 
 export enum NetworkOperation {
@@ -260,6 +261,20 @@ export class CleanupError extends BaseLaunchError {
   }
 }
 
+export class SessionFilesCleanupError extends BaseLaunchError {
+  readonly code = "FILES_CLEANUP_INCOMPLETE";
+
+  constructor(cause?: unknown) {
+    super(
+      LaunchErrorType.CLEANUP,
+      "Session files could not be cleared. Recreate the browser container.",
+      false,
+      { cleanupType: CleanupType.PRE_LAUNCH_FILE_CLEANUP },
+      cause,
+    );
+  }
+}
+
 /**
  * Thrown when the browser process fails to start or crashes immediately
  * Usually retryable as it may be a temporary issue
@@ -309,7 +324,12 @@ export function categorizeError(error: unknown, context?: string): BaseLaunchErr
   if (error instanceof BaseLaunchError) {
     return error;
   }
+  const categorized = categorizeByMessage(error, context);
+  categorized.cause ??= error;
+  return categorized;
+}
 
+function categorizeByMessage(error: unknown, context?: string): BaseLaunchError {
   const errorMessage = error instanceof Error ? error.message : String(error);
   const errorStack = error instanceof Error ? error.stack : undefined;
 
