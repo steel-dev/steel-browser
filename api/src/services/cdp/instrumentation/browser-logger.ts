@@ -60,7 +60,10 @@ export function createBrowserLogger(options: CreateBrowserLoggerOptions): Browse
   const record = (event: BrowserEventUnion) => {
     const mergedEvent = { ...context, ...event };
 
-    if (enableConsoleLogging) {
+    // Recording events carry the recorder extension's compressed rrweb payload. One page
+    // load can be tens of megabytes, and writing that to the console log blocks the event
+    // loop. Storage, the recording socket and the recording service still receive it.
+    if (enableConsoleLogging && event.type !== BrowserEventType.Recording) {
       options.baseLogger.info(mergedEvent, event.type);
     }
 

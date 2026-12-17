@@ -108,6 +108,34 @@ describe("BrowserLogger", () => {
     expect(logger.getContext()).toEqual({ count: 2 });
   });
 
+  it("keeps recording events out of the console log but still stores them", async () => {
+    const mockLog = vi.fn();
+    const write = vi.fn().mockResolvedValue(undefined);
+    const logger = createBrowserLogger({
+      baseLogger: { info: mockLog, error: vi.fn() },
+      storage: { write } as any,
+    });
+    const recording = {
+      type: BrowserEventType.Recording as const,
+      timestamp: "2025-01-01T00:00:00Z",
+      data: { events: ["x".repeat(1024)] },
+    };
+
+    logger.record(recording);
+    logger.record({
+      type: BrowserEventType.Navigation,
+      timestamp: "2025-01-01T00:00:01Z",
+      navigation: { url: "https://example.com" },
+    });
+
+    expect(mockLog).toHaveBeenCalledTimes(1);
+    expect(mockLog).toHaveBeenCalledWith(
+      expect.objectContaining({ type: BrowserEventType.Navigation }),
+      BrowserEventType.Navigation,
+    );
+    expect(write).toHaveBeenCalledWith(recording, {});
+  });
+
   it("should prioritize event fields over context fields", () => {
     const mockLog = vi.fn();
     const baseLogger = {
