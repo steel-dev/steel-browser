@@ -270,7 +270,7 @@ describe("CDPService desktop device emulation", () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
-  test("still applies its overrides on a short-lived session", async () => {
+  test("sizes the window on a short-lived session and keeps the user agent override attached", async () => {
     const service = serviceWith(desktopFingerprint);
     const { page, send, detach } = fakePage();
 
@@ -278,8 +278,17 @@ describe("CDPService desktop device emulation", () => {
     await (service as any).injectFingerprintSafely(page, desktopFingerprint);
 
     expect(page.createCDPSession).toHaveBeenCalledTimes(2);
-    expect(detach).toHaveBeenCalledTimes(2);
-    expect(page.setUserAgent).toHaveBeenCalledWith(DESKTOP_UA);
+    // Only the device-metrics session detaches; detaching the other would drop
+    // navigator.platform and the accept-language.
+    expect(detach).toHaveBeenCalledOnce();
+    expect(page.setUserAgent).toHaveBeenCalledWith(
+      DESKTOP_UA,
+      expect.objectContaining({
+        brands: [{ brand: "Chromium", version: "155" }],
+        platform: "Linux",
+        mobile: false,
+      }),
+    );
     expect(send).toHaveBeenCalledWith(
       "Page.setDeviceMetricsOverride",
       expect.objectContaining({
@@ -293,7 +302,8 @@ describe("CDPService desktop device emulation", () => {
     expect(send).toHaveBeenCalledWith(
       "Emulation.setUserAgentOverride",
       expect.objectContaining({
-        platform: "Linux",
+        platform: "Linux x86_64",
+        acceptLanguage: "en-US,en",
         userAgentMetadata: expect.objectContaining({
           platform: "Linux",
           platformVersion: "",
