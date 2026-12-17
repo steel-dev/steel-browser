@@ -1,0 +1,27 @@
+# ──────────────────────────────────────────
+# API key check, included in every protected location.
+# Generated from auth.conf.template by entrypoint.sh: the key comes from STEEL_API_KEY.
+#
+# The key is accepted from, in this order:
+#   1. the Steel-Api-Key header        (API clients)
+#   2. the ?apiKey= query parameter    (WebSocket / CDP clients, first UI visit)
+#   3. the steel_api_key cookie        (set for the UI after a valid key)
+# ──────────────────────────────────────────
+
+set $auth_key $http_steel_api_key;
+if ($auth_key = '') {
+    set $auth_key $arg_apikey;
+}
+if ($auth_key = '') {
+    set $auth_key $cookie_steel_api_key;
+}
+
+if ($auth_key = '') {
+    return 401 '{"error":"Missing Steel-Api-Key header or apiKey query parameter"}';
+}
+if ($auth_key != '${STEEL_API_KEY}') {
+    return 403 '{"error":"Invalid API key"}';
+}
+
+# Don't pass the key on to the browser API.
+proxy_set_header Steel-Api-Key "";
