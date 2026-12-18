@@ -512,6 +512,17 @@ describe("CDPService lifecycle hook ownership", () => {
     await service.shutdown(ShutdownReason.SESSION_END);
   });
 
+  test("leaves no idle browser behind when the session end asks for none", async () => {
+    const { service, events } = lifecycleFixture();
+    await service.startNewSession(sessionConfig("only", "only-metadata"));
+    events.length = 0;
+
+    await service.endSession(undefined, { relaunch: false });
+
+    expect(events.map((event) => event.phase)).toEqual(["shutdown"]);
+    expect(service.getBrowserInstance()).toBeNull();
+  });
+
   test("retains hook ownership across session end and the next idle-browser relaunch", async () => {
     const { service, events } = lifecycleFixture();
     const first = sessionConfig("first", "first-metadata");

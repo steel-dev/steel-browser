@@ -1653,7 +1653,10 @@ export class CDPService extends EventEmitter {
   }
 
   @traceable
-  public async endSession(reason: ShutdownReason = ShutdownReason.SESSION_END): Promise<void> {
+  public async endSession(
+    reason: ShutdownReason = ShutdownReason.SESSION_END,
+    { relaunch = true }: { relaunch?: boolean } = {},
+  ): Promise<void> {
     this.logger.info("Ending current session and resetting to default configuration.");
     const sessionConfig = this.currentSessionConfig!;
 
@@ -1681,8 +1684,7 @@ export class CDPService extends EventEmitter {
       await this.pluginManager.onAfterSessionEnd(sessionConfig);
     }
 
-    // Relaunch the idle browser
-    await this.launch(this.defaultLaunchConfig);
+    if (relaunch) await this.launch(this.defaultLaunchConfig);
   }
 
   private async onDisconnect(): Promise<void> {

@@ -278,7 +278,9 @@ export class SessionService {
     return session;
   }
 
-  public async endSession(): Promise<SessionDetails> {
+  public async endSession({
+    relaunch = true,
+  }: { relaunch?: boolean } = {}): Promise<SessionDetails> {
     this.activeSession.complete();
     this.activeSession.status = "released";
     this.activeSession.duration =
@@ -286,9 +288,9 @@ export class SessionService {
 
     if (this.activeSession.isSelenium) {
       this.seleniumService.close();
-      await this.cdpService.launch();
+      if (relaunch) await this.cdpService.launch();
     } else {
-      await this.cdpService.endSession();
+      await this.cdpService.endSession(undefined, { relaunch });
     }
 
     const releasedSession = this.activeSession;
