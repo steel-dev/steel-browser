@@ -99,15 +99,29 @@ Xvfb :99 -screen 0 1024x768x24 &
 # Check what's using the ports
 lsof -i :3000  # API port
 lsof -i :5173  # UI port
-lsof -i :9223  # CDP port
+lsof -i :9222  # Chrome CDP port
 
 # Kill processes using the ports
 kill -9 $(lsof -t -i:3000)
 
-# Use different ports
+# Run a second instance from source without a proxy
 export PORT=3001
-export CDP_REDIRECT_PORT=9224
+export CDP_PORT=9224
+export CHROME_USER_DATA_DIR="$HOME/.steel-chrome-2"
+unset CDP_REDIRECT_PORT
 ```
+
+`CDP_PORT` controls the port Chrome listens on and defaults to `9222`. For
+direct connections, remove any `CDP_REDIRECT_PORT` entry from `api/.env` so
+the debugger URLs use the same port. Give each running instance a separate
+Chrome user data directory to avoid profile lock conflicts.
+
+If you use a proxy, set `CDP_REDIRECT_PORT` to its public port. An explicit
+`CDP_DOMAIN` or `DOMAIN` still takes precedence.
+
+The bundled Docker nginx proxy listens on `9223` and forwards to Chrome on
+`9222`. For multiple containers, map distinct host ports and set each
+container's `CDP_DOMAIN` to its published host and port.
 
 ### 3. Memory Issues
 

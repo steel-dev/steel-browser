@@ -217,7 +217,7 @@ The API reads `api/.env` when you run it locally. Copy [`api/.env.example`](../a
 NODE_ENV=development
 HOST=0.0.0.0
 PORT=3000
-CDP_REDIRECT_PORT=9223
+CDP_PORT=9222
 
 # Chrome Configuration
 CHROME_HEADLESS=false  # Set to true for headless mode
