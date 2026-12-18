@@ -11,4 +11,12 @@ describe("cleanHtml", () => {
       "<html><body><p>hello</p></body></html>",
     );
   });
+
+  it("keeps empty table cells so later cells stay in their columns", async () => {
+    await expect(
+      cleanHtml("<table><tr><td>Acme</td><td></td><td>42</td></tr></table>"),
+    ).resolves.toBe(
+      "<html><body><table><tbody><tr><td>Acme</td><td></td><td>42</td></tr></tbody></table></body></html>",
+    );
+  });
 });
