@@ -25,7 +25,7 @@ export const cleanHtml = async (html: string): Promise<string> => {
     "data-.*",
     "role",
     "tabindex",
-    "onerror",
+    "on.*",
   ];
 
   const dom = new JSDOM(html);
