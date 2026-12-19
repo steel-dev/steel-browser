@@ -313,7 +313,11 @@ export const handleScrape = async (
       htmlContent = html;
       times.extractionTime = Date.now() - startTime - (times.pageLoadTime || 0);
 
-      scrapeResponse = { content: {}, metadata, links };
+      scrapeResponse = {
+        content: {},
+        metadata: { ...metadata, statusCode: response?.status() ?? metadata.statusCode },
+        links,
+      };
 
       if (base64Screenshot) {
         scrapeResponse.screenshot = base64Screenshot;
