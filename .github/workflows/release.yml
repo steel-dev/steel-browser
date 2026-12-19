@@ -58,7 +58,7 @@ jobs:
       # Generate changelog file from previous commits
       - name: Generate changelog
         if: steps.tag_check.outputs.exists == 'false'
-        uses: mikepenz/release-changelog-builder-action@c9dc8369bccbc41e0ac887f8fd674f5925d315f7 # v5
+        uses: mikepenz/release-changelog-builder-action@fd5e5bd95bc816fdb5da704f80acfdb18895aca6 # v6.6.0
         id: changelog
         with:
           mode: "COMMIT"
