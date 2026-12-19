@@ -12,7 +12,7 @@
   ],
   "scripts": {
     "build": "npm run build -w api -w ui",
-    "dev": "concurrently \"npm run dev -w api\" \"npm run dev -w ui\"",
+    "dev": "node scripts/check-dev-node.cjs && concurrently \"npm run dev -w api\" \"npm run dev -w ui\"",
     "test": "npm run test -w api",
     "prepare": "husky"
   },
@@ -20,6 +20,7 @@
     "@types/archiver": "^6.0.3",
     "concurrently": "^8.2.0",
     "lint-staged": "^16.4.0",
+    "semver": "^7.7.4",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   },
