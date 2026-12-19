@@ -4,6 +4,7 @@ import { getErrors } from "../../utils/errors.js";
 import { CreateSessionRequest, SessionDetails, SessionStreamRequest } from "./sessions.schema.js";
 import { CookieData } from "../../services/context/types.js";
 import { getUrl, getBaseUrl } from "../../utils/url.js";
+import { createEmptyNetworkUsage } from "../../services/cdp/instrumentation/network-usage.js";
 
 export const handleLaunchBrowserSession = async (
   server: FastifyInstance,
@@ -112,6 +113,7 @@ export const handleGetSessionDetails = async (
       proxy: "",
       proxyTxBytes: 0,
       proxyRxBytes: 0,
+      networkUsage: createEmptyNetworkUsage(),
       solveCaptcha: false,
     } as SessionDetails);
   }
@@ -122,6 +124,7 @@ export const handleGetSessionDetails = async (
   return reply.send({
     ...session,
     duration,
+    networkUsage: server.sessionService.getNetworkUsage(),
   });
 };
 
@@ -134,6 +137,7 @@ export const handleGetSessions = async (
     ...server.sessionService.activeSession,
     duration:
       new Date().getTime() - new Date(server.sessionService.activeSession.createdAt).getTime(),
+    networkUsage: server.sessionService.getNetworkUsage(),
   };
   const pastSessions = server.sessionService.pastSessions;
   return reply.send({ sessions: [currentSession, ...pastSessions] });
