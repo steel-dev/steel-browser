@@ -12,8 +12,9 @@ permissions:
 jobs:
   assign:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Auto Assign
-        uses: kentaro-m/auto-assign-action@v1.2.5
+        uses: kentaro-m/auto-assign-action@3e986bf9c274729de0d85191da42484917883328 # v1.2.5
         with:
           configuration-path: ".github/auto-assign.yml"
