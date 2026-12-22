@@ -417,3 +417,50 @@ describe("FileService session archives", () => {
     expect(await fs.promises.readdir(root)).toEqual([]);
   });
 });
+
+describe("FileService list and download", () => {
+  let testDirectory: string;
+  let server: ReturnType<typeof Fastify>;
+
+  afterEach(async () => {
+    await server.close();
+    await fs.promises.rm(testDirectory, { recursive: true, force: true });
+  });
+
+  async function setup() {
+    testDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "steel-files-list-"));
+    const service = new FileService({ baseFilesPath: path.join(testDirectory, "files") });
+    server = Fastify();
+    server.decorate("fileService", service);
+    server.decorate("sessionService", { activeSession: { id: "test", status: "live" } } as never);
+    server.decorate("steelBrowserConfig", { apiReference: false });
+    await server.register(schemas);
+    await server.register(filesRoutes);
+    await server.ready();
+    return { service, root: service.getBaseFilesPath() };
+  }
+
+  const listed = async () =>
+    (await server.inject("/sessions/test/files"))
+      .json()
+      .data.map((file: { path: string }) => path.basename(file.path));
+
+  it("lists a browser download only after its final rename, and an explicit .crdownload upload", async () => {
+    const { service, root } = await setup();
+    await service.saveFile({ filePath: "uploaded.crdownload", stream: Readable.from("uploaded") });
+    const partial = path.join(root, "report.csv.crdownload");
+    await fs.promises.writeFile(partial, "part");
+    expect(await listed()).toEqual(["uploaded.crdownload"]);
+
+    await fs.promises.rename(partial, path.join(root, "report.csv"));
+    expect((await listed()).sort()).toEqual(["report.csv", "uploaded.crdownload"]);
+  });
+
+  it("returns 404 for a file that is gone", async () => {
+    await setup();
+    expect((await server.inject("/sessions/test/files/missing.csv")).statusCode).toBe(404);
+    expect(
+      (await server.inject({ method: "HEAD", url: "/sessions/test/files/missing.csv" })).statusCode,
+    ).toBe(404);
+  });
+});

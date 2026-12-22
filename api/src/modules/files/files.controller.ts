@@ -10,7 +10,11 @@ import path from "path";
 import { Readable } from "stream";
 import { pipeline } from "node:stream/promises";
 import { v4 as uuidv4 } from "uuid";
-import { FileService, getArchiveErrorCode } from "../../services/file.service.js";
+import {
+  FileNotFoundError,
+  FileService,
+  getArchiveErrorCode,
+} from "../../services/file.service.js";
 import { attachmentContentDisposition } from "../../utils/content-disposition.js";
 import { getErrors } from "../../utils/errors.js";
 
@@ -222,7 +226,9 @@ export class FilesController {
       return reply.send(stream);
     } catch (e: unknown) {
       const error = getErrors(e);
-      return reply.code(500).send({ success: false, message: error });
+      return reply
+        .code(e instanceof FileNotFoundError ? 404 : 500)
+        .send({ success: false, message: error });
     }
   }
 
@@ -231,9 +237,14 @@ export class FilesController {
     request: FastifyRequest<{ Params: { sessionId: string; "*": string } }>,
     reply: FastifyReply,
   ) {
-    const { size, lastModified } = await this.fileService.getFile({
-      filePath: request.params["*"],
-    });
+    const file = await this.fileService
+      .getFile({ filePath: request.params["*"] })
+      .catch((e: unknown) => {
+        if (e instanceof FileNotFoundError) return undefined;
+        throw e;
+      });
+    if (!file) return reply.code(404).send();
+    const { size, lastModified } = file;
 
     const name = request.params["*"].split("/").pop() || "downloaded-file";
 
