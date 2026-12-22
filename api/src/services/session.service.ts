@@ -65,6 +65,7 @@ export class SessionService {
 
   public pastSessions: Session[] = [];
   public activeSession: Session;
+  private timeoutTimer: NodeJS.Timeout | undefined;
 
   constructor(config: {
     cdpService: CDPService;
@@ -108,6 +109,8 @@ export class SessionService {
     extensions?: string[];
     timezone?: string;
     timezoneLookupTimeoutMs?: number;
+    /** Release the session automatically this many ms after it starts. */
+    timeout?: number;
     dimensions?: { width: number; height: number };
     extra?: BrowserLaunchExtra;
     credentials: CredentialsOptions;
@@ -275,7 +278,23 @@ export class SessionService {
       throw new Error("Session changed during launch");
     }
     session.status = "live";
+    if (options.timeout) this.scheduleTimeout(session, options.timeout);
     return session;
+  }
+
+  // Counted from createdAt so the deadline matches the `duration` clients see.
+  private scheduleTimeout(session: Session, timeout: number) {
+    session.timeout = timeout;
+    const elapsed = Date.now() - new Date(session.createdAt).getTime();
+    this.timeoutTimer = setTimeout(
+      () => {
+        if (this.activeSession !== session || session.status !== "live") return;
+        this.endSession().catch((err) =>
+          this.logger.error({ err, sessionId: session.id }, "Failed to release timed-out session"),
+        );
+      },
+      Math.max(0, timeout - elapsed),
+    );
   }
 
   public async endSession({
@@ -317,6 +336,8 @@ export class SessionService {
   }
 
   private async resetSessionInfo(overrides?: Partial<SessionDetails>): Promise<Session> {
+    clearTimeout(this.timeoutTimer);
+    this.timeoutTimer = undefined;
     this.activeSession.complete();
 
     await this.activeSession.proxyServer?.close(true);

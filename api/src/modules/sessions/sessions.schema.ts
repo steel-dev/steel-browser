@@ -69,6 +69,16 @@ const CreateSession = z.object({
   persist: z.boolean().optional().describe("Flag to indicate if session should be persisted"),
   userDataDir: z.string().optional().describe("User data directory path to use for the session"),
   timezone: z.string().optional().describe("Timezone to use for the session"),
+  timeout: z
+    .number()
+    .int()
+    .min(1)
+    // setTimeout fires immediately for delays past 2^31 - 1 ms (~24.8 days)
+    .max(2_147_483_647)
+    .optional()
+    .describe(
+      "Session timeout in milliseconds, counted from when the session starts. The session is released automatically when it runs out. Omit for no timeout.",
+    ),
   dimensions: z
     .object({
       width: z.number(),
