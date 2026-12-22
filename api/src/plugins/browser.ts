@@ -42,7 +42,7 @@ const browserInstancePlugin: FastifyPluginAsync<{ defaultProxyUrl?: string }> = 
       memoryLimit: loggingConfig.memoryLimit ?? "128MB",
       parquetCompression: "none",
       enableWriteBuffer: true,
-      writeBufferSize: loggingConfig.writeBufferSize ?? 200,
+      writeBufferSize: loggingConfig.writeBufferSize ?? 500,
       writeBufferFlushInterval: loggingConfig.writeBufferFlushInterval ?? 2000,
     });
 

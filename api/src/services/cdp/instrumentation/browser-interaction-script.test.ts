@@ -1,7 +1,10 @@
 import { JSDOM } from "jsdom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BROWSER_INTERACTION_BINDING } from "./browser-interaction-events.js";
-import { createBrowserInteractionScript } from "./browser-interaction-script.js";
+import {
+  createBrowserInteractionScript,
+  MAX_SCRIPTED_EVENTS_PER_SECOND,
+} from "./browser-interaction-script.js";
 import { BROWSER_INTERACTION_SOURCE } from "./browser-interaction-sanitize.js";
 
 function createDom(html: string) {
@@ -65,6 +68,95 @@ describe("browser interaction injected script", () => {
         },
       },
     });
+    dom.window.close();
+  });
+
+  it("caps the events a page dispatches itself", () => {
+    const { dom, binding } = createDom(`<button>Save</button><input type="checkbox" />`);
+    const button = dom.window.document.querySelector("button")!;
+    const checkbox = dom.window.document.querySelector("input")!;
+    const now = vi.spyOn(dom.window.performance, "now").mockReturnValue(5_000);
+    const measure = vi.spyOn(dom.window.Element.prototype, "getBoundingClientRect");
+    const clickRepeatedly = () => {
+      for (let i = 0; i < MAX_SCRIPTED_EVENTS_PER_SECOND; i += 1) {
+        button.click();
+        checkbox.click();
+      }
+    };
+
+    clickRepeatedly();
+    expect(binding).toHaveBeenCalledTimes(MAX_SCRIPTED_EVENTS_PER_SECOND);
+    expect(measure).not.toHaveBeenCalled();
+
+    now.mockReturnValue(6_000);
+    clickRepeatedly();
+    expect(binding).toHaveBeenCalledTimes(MAX_SCRIPTED_EVENTS_PER_SECOND * 2);
+    dom.window.close();
+  });
+
+  it("caps a scripted checkbox while clicks are suppressed after a drag", async () => {
+    const { dom, binding } = createDom(`<button>Drag</button><input type="checkbox" />`);
+    const button = dom.window.document.querySelector("button")!;
+    const checkbox = dom.window.document.querySelector("input")!;
+    const measure = vi.spyOn(dom.window.Element.prototype, "getBoundingClientRect");
+    vi.spyOn(dom.window.performance, "now").mockReturnValue(5_000);
+    vi.spyOn(dom.window.Date, "now").mockReturnValue(1_000);
+
+    button.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true, clientX: 0 }));
+    button.dispatchEvent(new dom.window.MouseEvent("mouseup", { bubbles: true, clientX: 20 }));
+    await Promise.resolve();
+    for (let i = 0; i < MAX_SCRIPTED_EVENTS_PER_SECOND; i += 1) checkbox.click();
+
+    const actions = payloads(binding).map((payload) => payload.interaction.action);
+    expect(actions).toHaveLength(MAX_SCRIPTED_EVENTS_PER_SECOND);
+    expect(actions).not.toContain("click");
+    expect(measure).not.toHaveBeenCalled();
+    dom.window.close();
+  });
+
+  it("does not count skipped typing toward the cap", () => {
+    const { dom, binding } = createDom(`<input />`);
+    const input = dom.window.document.querySelector("input")!;
+
+    for (let i = 0; i < MAX_SCRIPTED_EVENTS_PER_SECOND; i += 1) {
+      input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { bubbles: true, key: "a" }));
+    }
+    input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
+
+    expect(payloads(binding).map((payload) => payload.interaction.keyboard.key)).toEqual(["Enter"]);
+    dom.window.close();
+  });
+
+  it("keeps an accepted drag when a later mousedown is over the cap", () => {
+    const { dom, binding } = createDom(`<button>Drag</button>`);
+    const button = dom.window.document.querySelector("button")!;
+    const press = (type: string, clientX: number) =>
+      button.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: true, clientX }));
+    vi.spyOn(dom.window.performance, "now").mockReturnValue(5_000);
+
+    press("mousedown", 0);
+    for (let i = 0; i < MAX_SCRIPTED_EVENTS_PER_SECOND; i += 1) button.click();
+    binding.mockClear();
+    press("mousedown", 50);
+    press("mouseup", 100);
+
+    expect(payloads(binding)[0].interaction.pointer).toMatchObject({ startX: 0, endX: 100 });
+    dom.window.close();
+  });
+
+  it("reads editability from the nearest contenteditable ancestor", () => {
+    const { dom, binding } = createDom(`
+      <div contenteditable="true">
+        <button id="editable">typed private note</button>
+        <div contenteditable="false"><button id="fixed">Save</button></div>
+      </div>
+    `);
+
+    dom.window.document.querySelector<HTMLElement>("#editable")!.click();
+    dom.window.document.querySelector<HTMLElement>("#fixed")!.click();
+
+    const texts = payloads(binding).map((payload) => payload.interaction.target.text);
+    expect(texts).toEqual([undefined, "Save"]);
     dom.window.close();
   });
 

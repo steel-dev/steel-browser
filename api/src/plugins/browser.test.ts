@@ -8,7 +8,7 @@ import browserInstancePlugin from "./browser.js";
 afterEach(() => vi.restoreAllMocks());
 
 it.each([
-  { overrides: {}, threads: "1", memory: "128MB", batch: 200, interval: 2000 },
+  { overrides: {}, threads: "1", memory: "128MB", batch: 500, interval: 2000 },
   {
     overrides: {
       maxThreads: 2,
