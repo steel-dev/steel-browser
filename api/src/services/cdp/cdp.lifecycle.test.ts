@@ -132,6 +132,41 @@ describe("CDPService lifecycle hook ownership", () => {
     vi.clearAllMocks();
   });
 
+  test.each([
+    { port: 9224, redirect: undefined, advertised: 9224 },
+    { port: 9222, redirect: "9223", advertised: 9223 },
+  ])(
+    "launches Chrome on $port and advertises $advertised",
+    async ({ port, redirect, advertised }) => {
+      const original = { ...env, CDP_REDIRECT_PORT: env.CDP_REDIRECT_PORT };
+      Object.assign(env, {
+        HOST: "127.0.0.1",
+        USE_SSL: false,
+        DOMAIN: undefined,
+        CDP_DOMAIN: undefined,
+        CDP_PORT: port,
+        CDP_REDIRECT_PORT: redirect,
+      });
+      try {
+        const { service } = lifecycleFixture();
+        await service.launch(sessionConfig("cdp-port", "cdp-port"));
+        const args = vi.mocked(puppeteer.launch).mock.calls.at(-1)![0]!.args ?? [];
+        expect(args.filter((arg) => arg.startsWith("--remote-debugging-port="))).toEqual([
+          `--remote-debugging-port=${port}`,
+        ]);
+        expect(service.getDebuggerUrl()).toBe(
+          `http://127.0.0.1:${advertised}/devtools/devtools_app.html`,
+        );
+        expect(service.getDebuggerWsUrl("page")).toBe(
+          `ws://127.0.0.1:${advertised}/devtools/page/page`,
+        );
+        await service.shutdown(ShutdownReason.SESSION_END);
+      } finally {
+        Object.assign(env, original);
+      }
+    },
+  );
+
   test.each([false, true])(
     "leaves global window sizing to a native browser: %s",
     async (native) => {
