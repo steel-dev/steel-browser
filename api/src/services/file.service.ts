@@ -21,6 +21,8 @@ const ARCHIVE_ENTRY_LIMIT = 50_000;
 const ARCHIVE_BYTE_LIMIT = 20 * 1024 ** 3;
 const DOWNLOAD_SUFFIX = ".crdownload";
 
+export class FileNotFoundError extends Error {}
+
 type ArchiveEntry = {
   metadata: archiver.EntryData;
   file?: { path: string; size: number; dev: number; ino: number };
@@ -187,7 +189,7 @@ export class FileService {
       };
     } catch (error: any) {
       if (error.code === "ENOENT") {
-        throw new Error(`File not found: ${safeFilePath}`);
+        throw new FileNotFoundError(`File not found: ${safeFilePath}`);
       }
       console.error(`[FileService] Error accessing file ${safeFilePath} for download:`, error);
       throw new Error(`File not found or inaccessible: ${safeFilePath}`);
@@ -210,7 +212,7 @@ export class FileService {
       return file;
     } catch (error: any) {
       if (error.code === "ENOENT") {
-        throw new Error(`File not found: ${safeFilePath}`);
+        throw new FileNotFoundError(`File not found: ${safeFilePath}`);
       }
       console.error(`[FileService] Error accessing file ${safeFilePath} for getFile:`, error);
       throw new Error(`File not found or inaccessible: ${safeFilePath}`);
@@ -230,6 +232,7 @@ export class FileService {
           if (entry.isFile()) {
             try {
               const stats = await fs.promises.stat(entryPath);
+              if (this.isPendingDownload(entryPath, stats)) continue;
               allFiles.push({
                 path: entryPath,
                 size: stats.size,
