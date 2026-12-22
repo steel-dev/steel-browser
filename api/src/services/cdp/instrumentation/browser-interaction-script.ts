@@ -128,17 +128,20 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   let scriptedWindowStart = 0;
   let scriptedEvents = 0;
 
-  // Pages can dispatch thousands of events a second, so log only some of those. A checkbox clicked
-  // by a script fires trusted input and change events, so count every event until the script ends.
-  const shouldLog = (event: Event) => {
+  // A checkbox clicked by a script fires trusted input and change events, so every event until the
+  // script ends counts as scripted. Handlers call this before anything else, so none is missed.
+  const isScripted = (event: Event) => {
     if (!event.isTrusted && !scriptRunning) {
       scriptRunning = true;
       queueMicrotask(() => {
         scriptRunning = false;
       });
     }
-    if (!scriptRunning) return true;
+    return scriptRunning;
+  };
 
+  // Pages can dispatch thousands of events a second, so log only some of those.
+  const underScriptedLimit = () => {
     const now = performance.now();
     if (now - scriptedWindowStart >= 1000) {
       scriptedWindowStart = now;
@@ -149,11 +152,14 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   };
 
   // The native property forces a style recalculation, which is too slow for scripted events.
-  const isContentEditable = (element: HTMLElement) =>
-    scriptRunning
-      ? document.designMode === "on" ||
-        element.closest('[contenteditable]:not([contenteditable="false" i])') !== null
-      : element.isContentEditable;
+  const isContentEditable = (element: HTMLElement) => {
+    if (!scriptRunning) return element.isContentEditable;
+    if (document.designMode === "on") return true;
+    const host = element.closest(
+      '[contenteditable="" i], [contenteditable="true" i], [contenteditable="plaintext-only" i], [contenteditable="false" i]',
+    );
+    return host !== null && host.getAttribute("contenteditable")?.toLowerCase() !== "false";
+  };
 
   const isEditableElement = (element: Element) =>
     element instanceof HTMLInputElement ||
@@ -370,6 +376,7 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     startTime: number;
     startTargetSnapshot?: ReturnType<typeof targetSnapshot>;
     button: number;
+    scripted: boolean;
   } | null = null;
   let suppressClickUntil = 0;
 
@@ -377,14 +384,15 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     "mousedown",
     (event) => {
       const mouseEvent = event as MouseEvent;
-      dragState = null;
-      if (!shouldLog(event)) return;
+      const scripted = isScripted(event);
+      if (scripted && !underScriptedLimit()) return;
       dragState = {
         startX: mouseEvent.clientX,
         startY: mouseEvent.clientY,
         startTime: Date.now(),
         startTargetSnapshot: targetSnapshot(mouseEvent),
         button: mouseEvent.button,
+        scripted,
       };
     },
     { capture: true, passive: true },
@@ -394,9 +402,11 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     "mouseup",
     (event) => {
       const mouseEvent = event as MouseEvent;
+      const scripted = isScripted(event);
       const current = dragState;
+      if (!current || current.scripted !== scripted) return;
       dragState = null;
-      if (!current || current.button !== mouseEvent.button) return;
+      if (current.button !== mouseEvent.button) return;
 
       const dx = mouseEvent.clientX - current.startX;
       const dy = mouseEvent.clientY - current.startY;
@@ -434,8 +444,9 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     "click",
     (event) => {
       const mouseEvent = event as MouseEvent;
+      const scripted = isScripted(event);
       if (Date.now() < suppressClickUntil) return;
-      if (!shouldLog(event)) return;
+      if (scripted && !underScriptedLimit()) return;
       send(mouseEvent, {
         action: mouseEvent.detail > 1 ? "doubleClick" : "click",
         eventType: mouseEvent.type,
@@ -464,9 +475,9 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     "keydown",
     (event) => {
       const keyboardEvent = event as KeyboardEvent;
+      const scripted = isScripted(event);
       if (keyboardEvent.repeat) return;
       if (modifierKeys.has(keyboardEvent.key)) return;
-      if (!shouldLog(event)) return;
 
       const target = keyboardEvent.target;
       const isPrintable = typeof keyboardEvent.key === "string" && keyboardEvent.key.length === 1;
@@ -477,6 +488,7 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
         (target instanceof HTMLElement && isContentEditable(target));
 
       if (isPrintable && !hasModifier && isEditable) return;
+      if (scripted && !underScriptedLimit()) return;
 
       send(keyboardEvent, {
         action: "keyPress",
@@ -496,7 +508,7 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   document.addEventListener(
     "input",
     (event) => {
-      if (!shouldLog(event)) return;
+      if (isScripted(event) && !underScriptedLimit()) return;
       send(event, {
         action: "input",
         eventType: "input",
@@ -509,7 +521,7 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   document.addEventListener(
     "change",
     (event) => {
-      if (!shouldLog(event)) return;
+      if (isScripted(event) && !underScriptedLimit()) return;
       send(event, {
         action: "change",
         eventType: "change",
@@ -522,7 +534,7 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   document.addEventListener(
     "submit",
     (event) => {
-      if (!shouldLog(event)) return;
+      if (isScripted(event) && !underScriptedLimit()) return;
       send(event, {
         action: "submit",
         eventType: event.type,
