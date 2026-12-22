@@ -71,4 +71,15 @@ describe("FilesController download headers", () => {
 
     expect(headers.get("Content-Disposition")).toContain('filename="a_b.txt"');
   });
+
+  it("sends Last-Modified as an HTTP date", async () => {
+    const download = createReply();
+    const head = createReply();
+
+    await createController().handleFileDownload(server, requestFor("a.txt"), download.reply);
+    await createController().handleFileHead(server, requestFor("a.txt"), head.reply);
+
+    expect(download.headers.get("Last-Modified")).toBe("Thu, 01 Jan 1970 00:00:00 GMT");
+    expect(head.headers.get("Last-Modified")).toBe("Thu, 01 Jan 1970 00:00:00 GMT");
+  });
 });
