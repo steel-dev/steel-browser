@@ -129,7 +129,7 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   let scriptedEvents = 0;
 
   // A checkbox clicked by a script fires trusted input and change events, so every event until the
-  // script ends counts as scripted. Handlers call this before anything else, so none is missed.
+  // script ends counts as scripted. Call this before skipping an event.
   const isScripted = (event: Event) => {
     if (!event.isTrusted && !scriptRunning) {
       scriptRunning = true;
@@ -155,9 +155,7 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   const isContentEditable = (element: HTMLElement) => {
     if (!scriptRunning) return element.isContentEditable;
     if (document.designMode === "on") return true;
-    const host = element.closest(
-      '[contenteditable="" i], [contenteditable="true" i], [contenteditable="plaintext-only" i], [contenteditable="false" i]',
-    );
+    const host = element.closest("[contenteditable]");
     return host !== null && host.getAttribute("contenteditable")?.toLowerCase() !== "false";
   };
 
