@@ -27,6 +27,7 @@ export function NewSessionButton({ onStarted }: { onStarted: () => void }) {
       setError("Enter both width and height, or leave both empty.");
       return;
     }
+    const timeoutSeconds = text("timeout");
 
     setPending(true);
     setError(null);
@@ -37,6 +38,7 @@ export function NewSessionButton({ onStarted }: { onStarted: () => void }) {
         userAgent: text("userAgent"),
         proxyUrl: text("proxyUrl"),
         blockAds: data.get("blockAds") === "on",
+        timeout: timeoutSeconds ? Number(timeoutSeconds) * 1000 : undefined,
       });
       dialog.current?.close();
       form.reset();
@@ -132,6 +134,24 @@ export function NewSessionButton({ onStarted }: { onStarted: () => void }) {
                 spellCheck={false}
               />
             </label>
+            <div className="field">
+              <label htmlFor="timeout-input">Timeout</label>
+              <input
+                id="timeout-input"
+                className="input"
+                name="timeout"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={2_147_483}
+                step={1}
+                placeholder="None"
+                aria-describedby="timeout-hint"
+              />
+              <p id="timeout-hint" className="field-hint">
+                Seconds until the session is released automatically. Leave empty for no timeout.
+              </p>
+            </div>
             <label className="switch-row">
               <span className="switch-text">
                 <span>Block ads</span>

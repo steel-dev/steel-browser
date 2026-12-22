@@ -100,3 +100,60 @@ it("keeps an incoming session unavailable when browser launch cannot clear the f
   await outcome;
   expect(service.activeSession.status).toBe("idle");
 });
+
+describe("SessionService session timeout", () => {
+  const start = (service: SessionService, timeout?: number) =>
+    service.startSession({ timezone: "UTC", credentials: undefined, timeout });
+
+  it("releases the session once its timeout runs out", async () => {
+    vi.useFakeTimers();
+    try {
+      const { service, cdpService } = createService();
+      const session = await start(service, 60_000);
+      expect(session).toMatchObject({ status: "live", timeout: 60_000 });
+
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(service.activeSession.id).toBe(session.id);
+      expect(cdpService.endSession).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(cdpService.endSession).toHaveBeenCalledOnce();
+      expect(session.status).toBe("released");
+      expect(service.pastSessions).toContain(session);
+      expect(service.activeSession.id).not.toBe(session.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not release a later session when an earlier one is released by hand", async () => {
+    vi.useFakeTimers();
+    try {
+      const { service, cdpService } = createService();
+      await start(service, 60_000);
+      await service.endSession();
+      const next = await start(service);
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(cdpService.endSession).toHaveBeenCalledOnce();
+      expect(service.activeSession).toBe(next);
+      expect(next).toMatchObject({ status: "live", timeout: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never releases a session started without a timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const { service, cdpService } = createService();
+      const session = await start(service);
+
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+      expect(cdpService.endSession).not.toHaveBeenCalled();
+      expect(session).toMatchObject({ status: "live", timeout: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

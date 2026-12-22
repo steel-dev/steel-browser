@@ -284,6 +284,10 @@ export type CreateSession = {
    */
   timezone?: string;
   /**
+   * Session timeout in milliseconds, counted from when the session starts. The session is released automatically when it runs out. Omit for no timeout.
+   */
+  timeout?: number;
+  /**
    * Dimensions to use for the session
    */
   dimensions?: {

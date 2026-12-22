@@ -529,6 +529,12 @@
             "type": "string",
             "description": "Timezone to use for the session"
           },
+          "timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "Session timeout in milliseconds, counted from when the session starts. The session is released automatically when it runs out. Omit for no timeout."
+          },
           "dimensions": {
             "type": "object",
             "properties": {

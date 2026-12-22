@@ -9,6 +9,15 @@ type Detail = {
   copy?: boolean;
 };
 
+function timeoutDetail(session: SessionDetails): Detail {
+  if (session.timeout <= 0) return { label: "Timeout", value: "None" };
+  const total = formatDuration(session.timeout);
+  if (session.status !== "live") return { label: "Timeout", value: total };
+
+  const left = formatDuration(session.timeout - session.duration);
+  return { label: "Timeout", value: `${total} · ${left} left` };
+}
+
 function detailsFor(session: SessionDetails): Detail[] {
   const details: Detail[] = [{ label: "ID", value: session.id, copy: true }];
 
@@ -19,7 +28,7 @@ function detailsFor(session: SessionDetails): Detail[] {
   details.push(
     { label: "Started", value: formatDate(session.createdAt) },
     { label: "Duration", value: formatDuration(session.duration) },
-    { label: "Timeout", value: session.timeout > 0 ? formatDuration(session.timeout) : "None" },
+    timeoutDetail(session),
     {
       label: "Viewport",
       value: session.dimensions
