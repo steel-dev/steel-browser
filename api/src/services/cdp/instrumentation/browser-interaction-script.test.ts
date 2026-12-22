@@ -1,7 +1,10 @@
 import { JSDOM } from "jsdom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BROWSER_INTERACTION_BINDING } from "./browser-interaction-events.js";
-import { createBrowserInteractionScript } from "./browser-interaction-script.js";
+import {
+  createBrowserInteractionScript,
+  MAX_SCRIPTED_EVENTS_PER_SECOND,
+} from "./browser-interaction-script.js";
 import { BROWSER_INTERACTION_SOURCE } from "./browser-interaction-sanitize.js";
 
 function createDom(html: string) {
@@ -65,6 +68,29 @@ describe("browser interaction injected script", () => {
         },
       },
     });
+    dom.window.close();
+  });
+
+  it("caps the events a page dispatches itself", () => {
+    const { dom, binding } = createDom(`<button>Save</button><input type="checkbox" />`);
+    const button = dom.window.document.querySelector("button")!;
+    const checkbox = dom.window.document.querySelector("input")!;
+    const now = vi.spyOn(dom.window.performance, "now").mockReturnValue(5_000);
+    const measure = vi.spyOn(dom.window.Element.prototype, "getBoundingClientRect");
+    const clickRepeatedly = () => {
+      for (let i = 0; i < MAX_SCRIPTED_EVENTS_PER_SECOND; i += 1) {
+        button.click();
+        checkbox.click();
+      }
+    };
+
+    clickRepeatedly();
+    expect(binding).toHaveBeenCalledTimes(MAX_SCRIPTED_EVENTS_PER_SECOND);
+    expect(measure).not.toHaveBeenCalled();
+
+    now.mockReturnValue(6_000);
+    clickRepeatedly();
+    expect(binding).toHaveBeenCalledTimes(MAX_SCRIPTED_EVENTS_PER_SECOND * 2);
     dom.window.close();
   });
 
