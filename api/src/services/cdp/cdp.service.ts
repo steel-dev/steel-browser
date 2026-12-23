@@ -82,6 +82,8 @@ import {
   createBrowserLogger as createInstrumentationLogger,
   BrowserLogger,
 } from "./instrumentation/browser-logger.js";
+import { NetworkUsageTracker } from "./instrumentation/network-usage.js";
+import type { NetworkUsage } from "../../modules/sessions/sessions.schema.js";
 import { executeBestEffort, executeCritical, executeOptional } from "./utils/error-handlers.js";
 import { ProfileInUseError, releaseStaleProfileLock } from "./utils/profile-lock.js";
 import "./utils/serialize-session-creation.js";
@@ -129,6 +131,7 @@ export class CDPService extends EventEmitter {
   private retryManager: RetryManager;
   private targetInstrumentationManager: TargetInstrumentationManager;
   private instrumentationLogger: BrowserLogger;
+  private networkUsageTracker = new NetworkUsageTracker();
 
   private blockedHosts: string[] = [];
   private compiledUrlPatterns: RegExp[] = [];
@@ -223,6 +226,10 @@ export class CDPService extends EventEmitter {
 
   public getInstrumentationLogger(): BrowserLogger {
     return this.instrumentationLogger;
+  }
+
+  public getNetworkUsage(): NetworkUsage {
+    return this.networkUsageTracker.snapshot();
   }
 
   public getLogger(name: string) {
@@ -1371,6 +1378,9 @@ export class CDPService extends EventEmitter {
               eventsEnabled: true,
             });
             this.downloadSettings = cdpSession;
+            cdpSession.on("Browser.downloadProgress", (event) => {
+              this.networkUsageTracker.recordDownloadProgress(event.guid, event.receivedBytes);
+            });
             this.logger.debug(
               `[CDPService] Download behavior configured with path: ${downloadPath}`,
             );
@@ -1626,6 +1636,10 @@ export class CDPService extends EventEmitter {
     // incoming metadata cannot affect cleanup of the previous browser instance.
     this.trackedOrigins.clear(); // Clear tracked origins when starting a new session
 
+    // Each session gets its own mutable tracker so late events from a previous
+    // target can never leak into the new session's summary.
+    this.networkUsageTracker = new NetworkUsageTracker();
+
     // Recreate target instrumentation manager with session-specific options
     this.targetInstrumentationManager = new TargetInstrumentationManager(
       this.instrumentationLogger,
@@ -1633,6 +1647,7 @@ export class CDPService extends EventEmitter {
       {
         dangerouslyLogRequestDetails: sessionConfig.dangerouslyLogRequestDetails,
         captureWorkerNetwork: sessionConfig.captureWorkerNetwork,
+        networkUsageTracker: this.networkUsageTracker,
       },
       this.pluginManager.onTargetSession.bind(this.pluginManager),
     );

@@ -1,9 +1,11 @@
 import type { CDPSession, Protocol, TargetType } from "puppeteer-core";
 import { BrowserEventType } from "../../../types/index.js";
 import { BrowserLogger } from "./browser-logger.js";
+import type { NetworkUsageTracker } from "./network-usage.js";
 
 export interface AttachNetworkEventsOptions {
   dangerouslyLogRequestDetails?: boolean;
+  networkUsageTracker?: NetworkUsageTracker;
 }
 
 const MAX_BODY_SIZE = 1_048_576; // 1 MB
@@ -27,12 +29,14 @@ export function attachNetworkEvents(
   options?: AttachNetworkEventsOptions,
 ): void {
   const logBodies = options?.dangerouslyLogRequestDetails === true;
+  const networkUsage = options?.networkUsageTracker;
 
   // Track request metadata by requestId for use in loadingFailed (url) and loadingFinished (mimeType)
   const requestMeta = new Map<string, { url: string; mimeType?: string }>();
 
   session.on("Network.requestWillBeSent", (event: Protocol.Network.RequestWillBeSentEvent) => {
     requestMeta.set(event.requestId, { url: event.request.url });
+    networkUsage?.recordRequest(event.request);
 
     logger.record({
       type: BrowserEventType.Request,
@@ -52,6 +56,8 @@ export function attachNetworkEvents(
   });
 
   session.on("Network.responseReceived", (event: Protocol.Network.ResponseReceivedEvent) => {
+    networkUsage?.recordResponse();
+
     const meta = requestMeta.get(event.requestId);
     if (meta) {
       meta.mimeType = event.response.mimeType;
@@ -85,6 +91,8 @@ export function attachNetworkEvents(
   // When dangerouslyLogRequestDetails is enabled, also capture response bodies
   // (size-capped, text-only MIME types).
   session.on("Network.loadingFinished", (event: Protocol.Network.LoadingFinishedEvent) => {
+    networkUsage?.recordLoadingFinished(event.encodedDataLength);
+
     const meta = requestMeta.get(event.requestId);
     requestMeta.delete(event.requestId);
 
@@ -115,6 +123,8 @@ export function attachNetworkEvents(
   });
 
   session.on("Network.loadingFailed", (event: Protocol.Network.LoadingFailedEvent) => {
+    networkUsage?.recordRequestFailed();
+
     const url = requestMeta.get(event.requestId)?.url;
     requestMeta.delete(event.requestId);
 
