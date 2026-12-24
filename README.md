@@ -127,12 +127,15 @@ If you run on a custom host, copy [`.env.example`](./.env.example) to `.env` and
 
 ### Node.js
 
-Alternatively, if you have Node.js and Chrome installed, you can run both the server and the UI directly:
+To run both the server and the UI from source, install Chrome and a supported Node.js version. Use Node.js 22.22.2 or later in the 22.x series, 24.15.0 or later in the 24.x series, or 26.0.0 or later. Check the active version in the same terminal before installing dependencies.
 
 ```bash
+node --version
 npm install
 npm run dev
 ```
+
+If the startup check reports an unsupported version, see [Node.js version troubleshooting](./docs/DEVELOPMENT_SETUP.md#1-nodejs-version-mismatch).
 
 This will also start the Steel server on port 3000 and the UI on port 5173.
 
