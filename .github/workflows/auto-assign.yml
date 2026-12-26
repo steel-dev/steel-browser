@@ -15,6 +15,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Auto Assign
-        uses: kentaro-m/auto-assign-action@3e986bf9c274729de0d85191da42484917883328 # v1.2.5
+        uses: kentaro-m/auto-assign-action@0a2c53d3721e4c5cfcce6afd4014aecc337979f6 # v2.0.2
         with:
           configuration-path: ".github/auto-assign.yml"
