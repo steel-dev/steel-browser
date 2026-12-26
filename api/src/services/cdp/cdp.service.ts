@@ -1787,23 +1787,19 @@ export class CDPService extends EventEmitter {
     try {
       const { fingerprint, headers } = fingerprintData;
       const userAgentMetadata = fingerprint.navigator.userAgentData;
-      const { isMobile, navigatorPlatform, uaPlatform, override } =
+      const { navigatorPlatform, uaPlatform, override } =
         this.buildUserAgentOverride(fingerprintData);
 
-      if (isMobile) {
-        await page.setUserAgent(override.userAgent, override.userAgentMetadata);
-      } else {
-        await page.setUserAgent(override.userAgent);
-      }
+      // Puppeteer keeps the UA and client hints on the page's own session and re-applies them
+      // to workers and frames. It can't carry navigator.platform or the accept-language.
+      await page.setUserAgent(override.userAgent, override.userAgentMetadata);
 
-      await this.withEmulationSession(
-        page,
-        this.launchConfig?.runtimeSettingsApplied || isMobile,
-        async (session) => {
-          await page.setExtraHTTPHeaders(filterHeaders(headers));
-          await session.send("Emulation.setUserAgentOverride", override);
-        },
-      );
+      // The full override has to stay attached: Chrome drops a session's overrides when it
+      // detaches, which would revert navigator.platform and navigator.languages to the host's.
+      await this.withEmulationSession(page, true, async (session) => {
+        await page.setExtraHTTPHeaders(filterHeaders(headers));
+        await session.send("Emulation.setUserAgentOverride", override);
+      });
 
       const script = loadFingerprintScript({
         fixedPlatform: navigatorPlatform,
@@ -1912,7 +1908,8 @@ export class CDPService extends EventEmitter {
     } = {
       userAgent,
       acceptLanguage,
-      platform: isMobile ? navigatorPlatform : uaPlatform,
+      // navigator.platform, e.g. "Linux x86_64"; the UA-CH platform ("Linux") goes in the metadata.
+      platform: navigatorPlatform,
       userAgentMetadata: {
         brands:
           userAgentMetadata.brands as unknown as Protocol.Emulation.UserAgentMetadata["brands"],
