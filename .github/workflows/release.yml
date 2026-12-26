@@ -25,7 +25,7 @@ jobs:
       # Automatic semantic version bump (major/minor/patch from commit messages)
       - name: Bump version
         id: bump_version
-        uses: phips28/gh-action-bump-version@2422b2051d4c598644ce17a0053c4eff88cf3ff8 # v11.0.3
+        uses: phips28/gh-action-bump-version@63bc5b97aade4390bf3f33416b8adb891a0f28d7 # v12.0.2
         with:
           tag-prefix: "v"
           tag-suffix: "-beta"
