@@ -8,7 +8,6 @@ export const cleanHtml = async (html: string): Promise<string> => {
     "style",
     "path",
     "svg",
-    "br",
     "hr",
     "link",
     "object",
@@ -30,6 +29,9 @@ export const cleanHtml = async (html: string): Promise<string> => {
 
   const dom = new JSDOM(html);
   const document = dom.window.document;
+
+  // Keep the words on either side of a line break apart
+  document.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
 
   // Remove blacklisted elements
   blacklistedElements.forEach((tag) => {
