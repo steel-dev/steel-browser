@@ -11,4 +11,10 @@ describe("cleanHtml", () => {
       "<html><body><p>hello</p></body></html>",
     );
   });
+
+  it("keeps words separated by a line break apart", async () => {
+    await expect(cleanHtml("<p>12 Main Street<br>Springfield</p>")).resolves.toBe(
+      "<html><body><p>12 Main Street\nSpringfield</p></body></html>",
+    );
+  });
 });
