@@ -707,6 +707,16 @@ line two</textarea>`,
     <div style="height: 2000px"></div>
     <button onclick="document.title = 'low'">Low</button>
     <div style="position: relative"><button onclick="document.title = 'shaded'">Shaded</button><div style="position: absolute; inset: 0"></div></div>`,
+  "/own-pseudo": () => `<!doctype html><title>Own pseudo</title>
+    <style>
+      .row { position: relative; width: 300px; height: 60px; margin-bottom: 20px }
+      #pay, #empty { width: 0; height: 0; padding: 0; border: 0 }
+      #pay::after, #wide::after { content: ""; position: absolute; inset: 0 }
+      #wide { width: 40px; height: 20px }
+    </style>
+    <div class="row"><button id="pay" aria-label="Pay with card" onclick="document.title = 'pay'"></button></div>
+    <div class="row"><button id="wide" onclick="document.title = 'wide'">Wide</button></div>
+    <div class="row"><button id="empty" aria-label="Empty" onclick="document.title = 'empty'"></button></div>`,
   "/keys": () => `<!doctype html><title>Keys</title>
     <input aria-label="First"><input aria-label="Second">
     <input aria-label="Limited" maxlength="3">
@@ -1649,6 +1659,26 @@ describe.skipIf(!chrome)("command engine", () => {
         error: { code: "not_actionable", reason: "covered" },
       });
       expect(await page.title()).toBe("");
+    });
+
+    test("clicks a control through its own pseudo-element", async () => {
+      await open("/own-pseudo");
+      expect((await run({ command: "click", target: { css: "#wide" } })).results[0]).toMatchObject({
+        ok: true,
+      });
+      expect(await page.title()).toBe("wide");
+      expect(
+        (await run({ command: "click", target: { role: "button", name: "Pay with card" } }))
+          .results[0],
+      ).toMatchObject({ ok: true, effect: "applied" });
+      expect(await page.title()).toBe("pay");
+      const empty = await run({ command: "click", target: { css: "#empty" } });
+      expect(empty.results[0]).toMatchObject({
+        ok: false,
+        effect: "none",
+        error: { code: "not_actionable", reason: "no_box" },
+      });
+      expect(await page.title()).toBe("pay");
     });
 
     test("keeps only lines with refs or values and their ancestors when compact", async () => {

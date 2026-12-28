@@ -364,11 +364,45 @@ const SAMPLES: Array<[number, number]> = [
 
 const MAX_POINTS = 9;
 
+function hasArea(quad: number[]): boolean {
+  const xs = [quad[0], quad[2], quad[4], quad[6]];
+  const ys = [quad[1], quad[3], quad[5], quad[7]];
+  const left = Math.min(...xs);
+  const right = Math.max(...xs);
+  const top = Math.min(...ys);
+  const bottom = Math.max(...ys);
+  const width = right - left;
+  const height = bottom - top;
+  return width > 0 && height > 0;
+}
+
 async function visiblePoints(element: Element): Promise<{ points: Point[]; scrolled: Point }> {
-  const quads = await element.session
+  let quads = await element.session
     .send("DOM.getContentQuads", { backendNodeId: element.backendNodeId })
-    .then(({ quads }) => quads)
+    .then(({ quads }) => quads.filter(hasArea))
     .catch(() => []);
+  // A control can have no box of its own yet be clickable through its own ::before or ::after
+  // pseudo-element (e.g. Stripe Checkout's "Pay with card").
+  if (quads.length === 0) {
+    const pseudos = await element.session
+      .send("DOM.describeNode", { backendNodeId: element.backendNodeId })
+      .then(({ node }) =>
+        (node.pseudoElements ?? []).filter(
+          (pseudo) => pseudo.pseudoType === "before" || pseudo.pseudoType === "after",
+        ),
+      )
+      .catch(() => []);
+    quads = (
+      await Promise.all(
+        pseudos.map((pseudo) =>
+          element.session
+            .send("DOM.getContentQuads", { backendNodeId: pseudo.backendNodeId })
+            .then(({ quads }) => quads.filter(hasArea))
+            .catch(() => []),
+        ),
+      )
+    ).flat();
+  }
   if (quads.length === 0) {
     throw new CommandError("not_actionable", `${element.label} has no visible box.`, "no_box");
   }
