@@ -6,11 +6,13 @@ services:
       args:
         NODE_VERSION: 22.23.4
     ports:
-      - "3000:3000"
-      - "9223:9223"
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:9223:9223"
     environment:
       - DOMAIN=${DOMAIN:-localhost:3000}
       - CDP_DOMAIN=${CDP_DOMAIN:-localhost:9223}
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3000/v1/health"]
       interval: 10s
@@ -25,7 +27,7 @@ services:
       context: .
       dockerfile: ./ui/Dockerfile
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     environment:
       - API_URL=${API_URL:-http://api:3000}
     depends_on:

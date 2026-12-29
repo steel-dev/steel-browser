@@ -21,7 +21,7 @@ body:
       label: Steps to reproduce
       description: The smallest set of steps that shows the bug.
       placeholder: |
-        1. Start Steel Browser with `docker run -p 3000:3000 -p 9223:9223 ghcr.io/steel-dev/steel-browser`
+        1. Start Steel Browser with `docker run -p 127.0.0.1:3000:3000 -p 127.0.0.1:9223:9223 ghcr.io/steel-dev/steel-browser`
         2. Create a session with `POST /v1/sessions`
         3. ...
     validations:

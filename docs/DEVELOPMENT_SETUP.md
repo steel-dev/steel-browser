@@ -200,10 +200,10 @@ docker build -t steel-browser-api -f ./api/Dockerfile .
 docker build -t steel-browser-ui -f ./ui/Dockerfile .
 
 # Run API container
-docker run -p 3000:3000 -p 9223:9223 steel-browser-api
+docker run -p 127.0.0.1:3000:3000 -p 127.0.0.1:9223:9223 steel-browser-api
 
 # Run UI container
-docker run -p 5173:80 steel-browser-ui
+docker run -p 127.0.0.1:5173:80 steel-browser-ui
 ```
 
 ## 🔧 Development Configuration

@@ -2,14 +2,16 @@ services:
   api:
     image: ghcr.io/steel-dev/steel-browser-api:latest
     ports:
-      - "3000:3000"
-      - "9223:9223"
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:9223:9223"
     volumes:
       - logs:/data/logs
       - exports:/tmp/steel-browser-exports
     environment:
       - DOMAIN=${DOMAIN:-localhost:3000}
       - CDP_DOMAIN=${CDP_DOMAIN:-localhost:9223}
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
       - LOG_STORAGE_ENABLED=true
       - LOG_STORAGE_PATH=/data/logs/browser-logs.duckdb
     healthcheck:
@@ -24,7 +26,7 @@ services:
   ui:
     image: ghcr.io/steel-dev/steel-browser-ui:latest
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     environment:
       - API_URL=${API_URL:-http://api:3000}
     depends_on:

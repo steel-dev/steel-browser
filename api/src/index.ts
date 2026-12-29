@@ -1,8 +1,12 @@
 import fastify from "fastify";
-import fastifyCors from "@fastify/cors";
 import fastifySensible from "@fastify/sensible";
 import steelBrowserPlugin from "./steel-browser-plugin.js";
 import uiPlugin from "./plugins/ui-plugin.js";
+import requestGuard, {
+  createRequestChecker,
+  requestGuardOptionsFromEnv,
+} from "./plugins/request-guard.js";
+import { env } from "./env.js";
 import { ShutdownReason } from "./services/cdp/plugins/core/base-plugin.js";
 import { loggingConfig } from "./config.js";
 import { MB } from "./utils/size.js";
@@ -20,9 +24,11 @@ export const server = fastify({
   disableRequestLogging: true,
 });
 
+const checkRequest = createRequestChecker(requestGuardOptionsFromEnv(env));
+
 const setupServer = async () => {
+  await server.register(requestGuard, { checkRequest });
   await server.register(fastifySensible);
-  await server.register(fastifyCors, { origin: true });
 
   // Register UI plugin only in production (when we have built UI files)
   if (process.env.NODE_ENV === "production") {
@@ -33,6 +39,7 @@ const setupServer = async () => {
   }
 
   await server.register(steelBrowserPlugin, {
+    verifyUpgrade: (request) => checkRequest(request.headers) === "ok",
     fileStorage: {
       maxSizePerSession: 100 * MB,
     },

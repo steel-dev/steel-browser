@@ -5,7 +5,9 @@ import path, { dirname } from "node:path";
 import { env } from "./env.js";
 import browserInstancePlugin from "./plugins/browser.js";
 import browserSessionPlugin from "./plugins/browser-session.js";
-import browserWebSocket from "./plugins/browser-socket/browser-socket.js";
+import browserWebSocket, {
+  type BrowserSocketOptions,
+} from "./plugins/browser-socket/browser-socket.js";
 import customBodyParser from "./plugins/custom-body-parser.js";
 import fileStoragePlugin from "./plugins/file-storage.js";
 import requestLogger from "./plugins/request-logger.js";
@@ -55,6 +57,8 @@ export interface SteelBrowserConfig {
     maxSizePerSession?: number;
   };
   customWsHandlers?: WebSocketHandler[];
+  // Return false to refuse a WebSocket upgrade with 403 before any handler runs.
+  verifyUpgrade?: BrowserSocketOptions["verifyUpgrade"];
   logging?: Pick<
     DuckDBStorageOptions,
     "memoryLimit" | "maxThreads" | "writeBufferSize" | "writeBufferFlushInterval"
@@ -91,6 +95,7 @@ const steelBrowserPlugin: FastifyPluginAsync<SteelBrowserConfig> = async (fastif
   await fastify.register(seleniumPlugin);
   await fastify.register(browserWebSocket, {
     customHandlers: opts.customWsHandlers,
+    verifyUpgrade: opts.verifyUpgrade,
   });
   await fastify.register(customBodyParser);
   await fastify.register(browserSessionPlugin);

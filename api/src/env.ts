@@ -17,6 +17,8 @@ const envSchema = z.object({
     .prefault("false"),
   CDP_REDIRECT_PORT: z.string().optional().default("9222"),
   CDP_DOMAIN: z.string().optional(),
+  CORS_ORIGINS: z.string().optional(),
+  ALLOWED_HOSTS: z.string().optional(),
   PROXY_URL: z.string().optional(),
   DEFAULT_HEADERS: z
     .string()

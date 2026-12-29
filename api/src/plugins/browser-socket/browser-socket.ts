@@ -1,5 +1,7 @@
 import { type FastifyInstance, type FastifyPluginAsync } from "fastify";
 import fp from "fastify-plugin";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
 import { WebSocketServer } from "ws";
 import { WebSocketRegistryService } from "../../services/websocket-registry.service.js";
 import { WebSocketHandler, WebSocketHandlerContext } from "../../types/websocket.js";
@@ -7,6 +9,7 @@ import { defaultHandlers } from "./handlers/index.js";
 
 export interface BrowserSocketOptions {
   customHandlers?: WebSocketHandler[];
+  verifyUpgrade?: (request: IncomingMessage) => boolean;
 }
 
 // WebSocket server instance
@@ -18,6 +21,22 @@ export function parseUpgradeParams(url: string): Record<string, string> | null {
     return Object.fromEntries(new URL(url || "", "http://localhost").searchParams.entries());
   } catch {
     return null;
+  }
+}
+
+function rejectUpgrade(socket: Duplex, status: string) {
+  if (socket.destroyed || !socket.writable) {
+    socket.destroy();
+    return;
+  }
+  try {
+    socket.end(`HTTP/1.1 ${status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`, () =>
+      socket.destroy(),
+    );
+    // Ensure the socket cannot linger if the peer never reads the response.
+    setTimeout(() => socket.destroy(), 1000).unref();
+  } catch {
+    socket.destroy();
   }
 }
 
@@ -55,20 +74,15 @@ const browserWebSocket: FastifyPluginAsync<BrowserSocketOptions> = async (
           { path: url.split("?", 1)[0].slice(0, 200) },
           "Rejecting invalid upgrade target",
         );
-        if (!socket.destroyed && socket.writable) {
-          try {
-            socket.end(
-              "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-              () => socket.destroy(),
-            );
-            // Ensure the socket cannot linger if the peer never reads the 400.
-            setTimeout(() => socket.destroy(), 1000).unref();
-          } catch {
-            socket.destroy();
-          }
-        } else {
-          socket.destroy();
-        }
+        rejectUpgrade(socket, "400 Bad Request");
+        return;
+      }
+      if (options.verifyUpgrade && !options.verifyUpgrade(request)) {
+        fastify.log.warn(
+          { host: request.headers.host, origin: request.headers.origin },
+          "Rejecting upgrade from a disallowed host or origin",
+        );
+        rejectUpgrade(socket, "403 Forbidden");
         return;
       }
       fastify.log.info("Upgrading browser socket...");

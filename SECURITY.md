@@ -37,7 +37,21 @@ When you self-host Steel Browser:
 docker run -p 127.0.0.1:3000:3000 -p 127.0.0.1:9223:9223 ghcr.io/steel-dev/steel-browser
 ```
 
-In Docker Compose, write each port the same way, such as `"127.0.0.1:5173:80"`. Don't rely on a host firewall alone. Ports that Docker publishes bypass firewalls such as UFW.
+The bundled `docker-compose.yml` already writes each port this way, such as `"127.0.0.1:5173:80"`. Don't rely on a host firewall alone. Ports that Docker publishes bypass firewalls such as UFW. If you need to reach the ports from another machine, change the mapping on purpose (for example `"0.0.0.0:3000:3000"`) and put authentication in front.
+
+### Network defaults
+
+Binding to loopback keeps other machines out, but web pages open in your own browser can still send requests to `localhost`. The API on port `3000` therefore checks two headers on every HTTP request and WebSocket upgrade, and answers `403` when either check fails:
+
+- `Origin`: requests with no `Origin` header (SDKs, curl, Puppeteer, Playwright) and same-host pages, like the bundled UI, are allowed. Other pages are allowed only from `localhost`, `*.localhost`, `127.0.0.0/8` or `[::1]` on any port, or from an origin listed in `CORS_ORIGINS`.
+- `Host`: loopback names, IP literals, single-label names (such as the Compose service name `api`), the hosts in `HOST`, `DOMAIN` and `CDP_DOMAIN`, and the names in `ALLOWED_HOSTS` are allowed. Other names are refused, which blocks DNS rebinding. `X-Forwarded-Host` is ignored for this check.
+
+| Variable        | Default | Meaning                                                                                                                                                         |
+| --------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CORS_ORIGINS`  | empty   | Comma-separated extra origins, such as `https://dashboard.example.com`. `*` allows any origin.                                                                  |
+| `ALLOWED_HOSTS` | empty   | Comma-separated extra `Host` names, such as `steel.internal.example`. A leading dot (`.internal.example`) also allows every subdomain. `*` turns the check off. |
+
+The `HOST` variable still defaults to `0.0.0.0` inside the container so that Docker can publish the ports. Port `9223` forwards to Chrome's remote debugging port, and Chrome applies its own `Host` check there. These checks run in the standalone server. If you embed `@steel-browser/api/plugin` in your own Fastify app, your app's CORS settings apply instead.
 
 We assess reports against this model. A report that only shows what a direct API caller can already do through navigation, scraping, or CDP is not a vulnerability on its own. We still welcome hardening suggestions.
 
