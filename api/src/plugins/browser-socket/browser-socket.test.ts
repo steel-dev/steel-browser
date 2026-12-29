@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import net from "node:net";
 import plugin, { parseUpgradeParams } from "./browser-socket.js";
+import { createRequestChecker, requestGuardOptionsFromEnv } from "../request-guard.js";
 
 describe("parseUpgradeParams", () => {
   it("reads query params from a normal upgrade path", () => {
@@ -220,5 +221,42 @@ describe("upgrade handler hardening", () => {
     expect(handlerMock).toHaveBeenCalledTimes(1);
     expect(sock.end).not.toHaveBeenCalled();
     expect(fastify.log.info).toHaveBeenCalledWith("Upgrading browser socket...");
+  });
+});
+
+describe("upgrade host and origin verification", () => {
+  const checkRequest = createRequestChecker(requestGuardOptionsFromEnv({}));
+  const verifyUpgrade = (req: any) => checkRequest(req.headers) === "ok";
+  const FORBIDDEN_403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+  it.each([
+    { host: "localhost:3000", origin: "https://evil.example" },
+    { host: "rebind.evil.example:3000", origin: "http://rebind.evil.example:3000" },
+    { host: "rebind.evil.example:3000" },
+  ])("refuses the CDP upgrade for %o with a 403", async (headers) => {
+    const fastify = makeFastify();
+    const upgrade = await upgradeHandlerFor(fastify, { verifyUpgrade });
+    const sock = fakeSocket();
+
+    await upgrade({ url: "/", headers }, sock, Buffer.alloc(0));
+    await vi.waitFor(() => expect(sock.destroy).toHaveBeenCalled());
+
+    expect(sock.endedWith).toBe(FORBIDDEN_403);
+    expect(fastify.cdpService.proxyWebSocket).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { host: "localhost:3000" },
+    { host: "127.0.0.1:3000", origin: "http://localhost:5173" },
+    { host: "localhost:3000", origin: "http://localhost:3000" },
+  ])("lets the CDP upgrade through for %o", async (headers) => {
+    const fastify = makeFastify();
+    const upgrade = await upgradeHandlerFor(fastify, { verifyUpgrade });
+    const sock = fakeSocket();
+
+    await upgrade({ url: "/", headers }, sock, Buffer.alloc(0));
+
+    expect(fastify.cdpService.proxyWebSocket).toHaveBeenCalledTimes(1);
+    expect(sock.end).not.toHaveBeenCalled();
   });
 });

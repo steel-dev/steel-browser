@@ -87,11 +87,13 @@ The simplest way to deploy/run a Steel browser instance locally is to run the pr
 
 ```bash
 # Pull and run the Docker image
-docker run -p 3000:3000 -p 9223:9223 ghcr.io/steel-dev/steel-browser
+docker run -p 127.0.0.1:3000:3000 -p 127.0.0.1:9223:9223 ghcr.io/steel-dev/steel-browser
 ```
 
 > [!WARNING]
-> Ports 3000 and 9223 have no authentication. Don't expose them to the public internet or other untrusted networks. See [SECURITY.md](SECURITY.md).
+> Ports 3000 and 9223 have no authentication. The command above publishes them on `127.0.0.1` only. Don't expose them to the public internet or other untrusted networks. See [SECURITY.md](SECURITY.md).
+
+By default the API only accepts cross-origin browser requests from `localhost`, `127.0.0.1` and `[::1]`, and only accepts loopback, IP-literal, single-label or `HOST`/`DOMAIN`/`CDP_DOMAIN` hostnames in the `Host` header. Set `CORS_ORIGINS` and `ALLOWED_HOSTS` to allow more. See [Network defaults](SECURITY.md#network-defaults).
 
 This will start the Steel browser server on port 3000 (http://localhost:3000) and the UI at http://localhost:3000/ui. The 9223 port is used for the console debugger.
 
@@ -123,7 +125,7 @@ You will also need to run it with `--build` to ensure the Docker images are re-b
 docker compose -f docker-compose.dev.yml up --build
 ```
 
-If you run on a custom host, copy [`.env.example`](./.env.example) to `.env` and set `DOMAIN` and `CDP_DOMAIN` to your host. Docker Compose reads the `.env` file automatically.
+If you run on a custom host, copy [`.env.example`](./.env.example) to `.env` and set `DOMAIN` and `CDP_DOMAIN` to your host. Docker Compose reads the `.env` file automatically. Both compose files publish ports on `127.0.0.1`. To reach them from another machine, change the port mappings on purpose (for example `"0.0.0.0:3000:3000"`) and put your own authentication in front.
 
 ### Node.js
 

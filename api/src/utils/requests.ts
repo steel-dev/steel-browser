@@ -63,11 +63,11 @@ export function tryParseUrl(url: string): URL | null {
 }
 
 // Hostnames are case-insensitive and may carry a trailing root dot ("example.com.").
-function normalizeHost(host: string): string {
+export function normalizeHost(host: string): string {
   return host.toLowerCase().replace(/\.$/, "");
 }
 
-function hostMatches(hostname: string, host: string): boolean {
+export function hostMatches(hostname: string, host: string): boolean {
   return hostname === host || hostname.endsWith(`.${host}`);
 }
 

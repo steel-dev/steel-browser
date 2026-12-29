@@ -25,7 +25,7 @@ The Commands API is experimental and off by default. Start the server with `ENAB
 
 ```bash
 # Docker
-docker run -e ENABLE_COMMANDS_API=true -p 3000:3000 -p 9223:9223 ghcr.io/steel-dev/steel-browser
+docker run -e ENABLE_COMMANDS_API=true -p 127.0.0.1:3000:3000 -p 127.0.0.1:9223:9223 ghcr.io/steel-dev/steel-browser
 
 # Local, from the repo root
 ENABLE_COMMANDS_API=true npm run dev -w api
