@@ -811,7 +811,7 @@ export class CDPService extends EventEmitter {
 
     const launched = this.launchQueue.then(async () => {
       if (this.browserInstance && this.reusePolicy && this.isReadyForReuse(this.browserInstance)) {
-        const reused = await this.launchInternal(config, this.reusePolicy);
+        const reused = await this.reuseBrowser(config, this.browserInstance, this.reusePolicy);
         if (reused) return reused;
       }
       const result = await this.retryManager.executeWithRetry(
@@ -823,6 +823,37 @@ export class CDPService extends EventEmitter {
     });
     this.launchQueue = launched.catch(() => undefined);
     return launched;
+  }
+
+  /** Returns null when the session needs a fresh browser instead. */
+  private async reuseBrowser(
+    config: BrowserLauncherOptions | undefined,
+    browser: Browser,
+    policy: SessionReusePolicy,
+  ): Promise<Browser | null> {
+    const next = config || this.defaultLaunchConfig;
+    const requested = { ...next };
+    const { launchConfig, currentSessionConfig } = this;
+    try {
+      return await this.launchInternal(config, policy);
+    } catch (error) {
+      const pageRefreshFailed =
+        error instanceof BrowserProcessError &&
+        error.context?.processState === BrowserProcessState.PAGE_REFRESH;
+      // The disconnect handler takes care of a browser that is gone.
+      if (!pageRefreshFailed || !browser.connected || this.browserInstance !== browser) throw error;
+
+      this.logger.warn(
+        "[CDPService] Could not open a page in the running browser; launching a new one",
+      );
+      // Shutdown hooks must clean up after the outgoing browser, not the incoming session, and
+      // the new browser must not inherit what preparing the old one wrote to the config.
+      this.launchConfig = launchConfig;
+      this.currentSessionConfig = currentSessionConfig;
+      for (const key of Object.keys(next)) delete next[key as keyof BrowserLauncherOptions];
+      Object.assign(next, requested);
+      return null;
+    }
   }
 
   private isReadyForReuse(browser: Browser): boolean {
@@ -1453,6 +1484,7 @@ export class CDPService extends EventEmitter {
             errorType: categorizedError.type,
             isRetryable: categorizedError.isRetryable,
             context: categorizedError.context,
+            cause: categorizedError.cause && String(categorizedError.cause),
           },
         },
         `[CDPService] LAUNCH ERROR (${categorizedError.type}): ${categorizedError.message}`,

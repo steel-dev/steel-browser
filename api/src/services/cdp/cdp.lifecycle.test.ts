@@ -83,6 +83,7 @@ function fakeBrowser(): Browser {
     setExtraHTTPHeaders: vi.fn().mockResolvedValue(undefined),
   };
   return Object.assign(new EventEmitter(), {
+    connected: true,
     close: vi.fn().mockResolvedValue(undefined),
     process: () => ({ kill: vi.fn() }),
     pages: vi.fn().mockResolvedValue([page]),
@@ -244,6 +245,68 @@ describe("CDPService lifecycle hook ownership", () => {
     expect(events.map((event) => event.phase)).toEqual(["launch"]);
     expect(service.getLaunchConfig()?.runtimeSettingsApplied).toBeUndefined();
     expect(await service.startNewSession({ ...service.getLaunchConfig()! })).not.toBe(browser);
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("launches a new browser when the running one cannot open the session page", async () => {
+    const { service, events } = lifecycleFixture();
+    service.setReusePolicy(
+      forSessions(async (next) => {
+        next.skipFingerprintInjection = true;
+        next.fingerprint = { fingerprint: {}, headers: {} } as never;
+      }),
+    );
+    const browser = await service.launch({ options: { headless: false }, userAgent: "Idle/1.0" });
+    const idle = service.getLaunchConfig()!;
+    vi.mocked(browser.newPage).mockRejectedValueOnce(new Error("Target.createTarget refused"));
+    const session: BrowserLauncherOptions = {
+      ...idle,
+      extra: { session: { id: "session" } },
+    };
+    events.length = 0;
+
+    const launched = await service.startNewSession(session);
+
+    expect(launched).not.toBe(browser);
+    expect(service.getBrowserInstance()).toBe(launched);
+    expect(browser.close).toHaveBeenCalled();
+    expect(puppeteer.launch).toHaveBeenCalledTimes(2);
+    expect(events.map((event) => event.phase)).toEqual(["shutdown", "launch"]);
+    expect(events[0].config?.extra?.session).toBeUndefined();
+    expect(events[1].config).toBe(session);
+    expect(service.getLaunchConfig()).toBe(session);
+    expect(session.runtimeSettingsApplied).toBeUndefined();
+    expect(session.fingerprint).toBeUndefined();
+    expect(session.skipFingerprintInjection).toBeUndefined();
+    expect(logger.error).toHaveBeenCalledWith(
+      {
+        error: expect.objectContaining({
+          context: expect.objectContaining({ processState: "page_refresh" }),
+          cause: "Error: Target.createTarget refused",
+        }),
+      },
+      expect.stringContaining("LAUNCH ERROR"),
+    );
+    await service.shutdown(ShutdownReason.SESSION_END);
+  });
+
+  test("fails the session when the running browser disconnects while opening its page", async () => {
+    const { service } = lifecycleFixture();
+    service.setReusePolicy(forSessions(vi.fn()));
+    const browser = await service.launch();
+    vi.mocked(browser.newPage).mockImplementationOnce(async () => {
+      Object.assign(browser, { connected: false });
+      throw new Error("Connection closed");
+    });
+
+    await expect(
+      service.startNewSession({
+        ...service.getLaunchConfig()!,
+        extra: { session: { id: "session" } },
+      }),
+    ).rejects.toThrow("Failed to refresh primary page");
+
+    expect(puppeteer.launch).toHaveBeenCalledOnce();
     await service.shutdown(ShutdownReason.SESSION_END);
   });
 
