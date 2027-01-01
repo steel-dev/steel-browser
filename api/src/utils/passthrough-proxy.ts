@@ -8,6 +8,7 @@ export const hopByHopHeaders = new Set([
   "proxy-authorization",
   "keep-alive",
   "te",
+  "trailer",
   "trailers",
   "transfer-encoding",
   "upgrade",
@@ -118,7 +119,7 @@ export const makePassthrough = function ({
 
     return {
       statusCode: proxyRes.statusCode ?? 500,
-      headers: proxyRes.headers as Record<string, string>,
+      headers: headers as Record<string, string>,
       body,
     };
   };
