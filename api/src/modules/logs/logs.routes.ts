@@ -5,6 +5,18 @@ import { $ref } from "../../plugins/schemas.js";
 import { LogQuery } from "../../services/cdp/instrumentation/storage/index.js";
 import { EmitEvent } from "../../types/enums.js";
 
+function parseLogQuery(query: LogQueryInput): LogQuery {
+  return {
+    startTime: query.startTime ? new Date(query.startTime) : undefined,
+    endTime: query.endTime ? new Date(query.endTime) : undefined,
+    eventTypes: query.eventTypes ? query.eventTypes.split(",") : undefined,
+    pageId: query.pageId,
+    targetType: query.targetType,
+    limit: query.limit,
+    offset: query.offset,
+  };
+}
+
 const logsRoutes: FastifyPluginAsync = async (fastify) => {
   const storage = fastify.cdpService.getInstrumentationLogger()?.getStorage?.();
 
@@ -30,15 +42,7 @@ const logsRoutes: FastifyPluginAsync = async (fastify) => {
 
       let result;
       try {
-        result = await storage.query({
-          startTime: query.startTime ? new Date(query.startTime) : undefined,
-          endTime: query.endTime ? new Date(query.endTime) : undefined,
-          eventTypes: query.eventTypes ? query.eventTypes.split(",") : undefined,
-          pageId: query.pageId,
-          targetType: query.targetType,
-          limit: query.limit,
-          offset: query.offset,
-        });
+        result = await storage.query(parseLogQuery(query));
       } catch (error) {
         fastify.log.error({ error }, "Error querying logs");
         throw error;
@@ -126,8 +130,8 @@ const logsRoutes: FastifyPluginAsync = async (fastify) => {
         description: "Export browser logs to Parquet format",
       },
     },
-    async (request: FastifyRequest<{ Querystring: LogQuery }>) => {
-      const query = request.query;
+    async (request: FastifyRequest<{ Querystring: LogQueryInput }>) => {
+      const query = parseLogQuery(request.query);
 
       // Generate a unique filename
       const fileName = `steel-browser-logs-${randomUUID()}.parquet`;
