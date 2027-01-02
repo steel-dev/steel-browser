@@ -1,4 +1,4 @@
-import { hideSecrets, SECRET_VALUES } from "./secrets.js";
+import { secretMask, SECRET_VALUES } from "./secrets.js";
 import { secretsIn } from "./snapshot.js";
 import {
   axNode,
@@ -194,10 +194,11 @@ async function candidates(scope: Scope, element: Element): Promise<Locator[]> {
     ...(await callOn<string[]>(element, SECRET_VALUES).catch(() => [])),
     ...(await secretsIn(scope.session)),
   ];
+  const maskSecret = secrets.length > 0 ? secretMask(secrets) : undefined;
   const unique: Locator[] = [];
   const positional: Locator[] = [];
   for (const { locator: candidate, raw } of ordered) {
-    if (raw.some((value) => hideSecrets(value, secrets) !== value)) {
+    if (maskSecret && raw.some((value) => maskSecret(value) !== value)) {
       continue;
     }
     const matches = await locate(scope, candidate).catch(() => []);
